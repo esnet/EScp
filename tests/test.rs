@@ -14,11 +14,11 @@ mod tests {
     #[test]
     #[timeout(300000)]
     fn test_file_operations() {
-      eprintln!("Creating ~1M files");
-      assert_eq!( escp::tst::create_files ("/tmp/test".to_string(), 56, 16384, 0, 4096) , true );
+      let temp_dir = escp::tst::create_memfs_test_files("escp_test_", 64, 0, 4096)
+        .expect("Failed to create test files in memory filesystem");
 
-      eprintln!("Iterating directory");
-      assert_eq!( escp::tst::iterate_dir("/tmp/test".to_string()), true );
+      eprintln!("Iterating directory {}", temp_dir.path.display());
+      assert_eq!( escp::tst::iterate_dir(temp_dir.path.to_string_lossy().into_owned()), true );
 
     }
 
