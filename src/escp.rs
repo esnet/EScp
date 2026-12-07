@@ -1,4 +1,4 @@
-#![allow(non_snake_case, unused_imports, dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_snake_case, unused_imports, dead_code, non_camel_case_types, non_upper_case_globals, suspicious_runtime_symbol_definitions)]
 include!("escp/bindings.rs");
 
 mod license;
@@ -11,7 +11,7 @@ use clap::Parser;
 use std::{env, process, thread, collections::HashMap};
 use std::ffi::{CString, CStr};
 use regex::Regex;
-use subprocess::{Popen, PopenConfig, Redirection};
+use subprocess::{Exec, Redirection};
 use std::{io, io::Read, io::Write, fs, slice, collections::VecDeque};
 use std::os::unix::net::{UnixStream,UnixListener};
 use std::os::fd::{AsRawFd, FromRawFd};

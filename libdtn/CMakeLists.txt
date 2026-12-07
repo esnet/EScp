@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.10)
 include(ExternalProject)
 cmake_policy(SET CMP0135 NEW)
 project(dtn)
@@ -48,8 +48,8 @@ include(CPack)
 
 
 ExternalProject_Add(zstd_project
-  URL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
-  URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+  URL https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
+  URL_HASH SHA256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
   CONFIGURE_COMMAND echo
   BUILD_COMMAND     cd lib && make ZSTD_LEGACY_SUPPORT=0 ZSTD_LIB_DEPRECATED=0  ZSTD_LIB_DICTBUILDER=0  -j 24 lib-nomt
   INSTALL_COMMAND   make -j 24 PREFIX=${CMAKE_CURRENT_BINARY_DIR}/zstd ZSTD_LEGACY_SUPPORT=0 ZSTD_LIB_DEPRECATED=0  ZSTD_LIB_DICTBUILDER=0  lib-nomt install
@@ -63,8 +63,8 @@ set_property(TARGET zstd PROPERTY IMPORTED_LOCATION ${CMAKE_CURRENT_BINARY_DIR}/
 add_dependencies(zstd zstd_project)
 
 ExternalProject_Add(isa-l_crypto_project
-  URL https://github.com/intel/isa-l_crypto/archive/refs/tags/v2.25.0.zip
-  URL_HASH SHA256=46f36985ec3e0e4a3b37f926b0fe8d3ee9d2a65f09c0af5c6d5a90903104d81f
+  URL https://github.com/intel/isa-l_crypto/archive/refs/tags/v2.26.1.zip
+  URL_HASH SHA256=1a5f20fd0f48552783d9132380d184107d300f37c830b2859f321fbd41292b0e
   CONFIGURE_COMMAND ./autogen.sh && ./configure --prefix=${CMAKE_CURRENT_BINARY_DIR}/isal
   BUILD_COMMAND     make -j 24
   INSTALL_COMMAND   make install
@@ -92,8 +92,8 @@ ExternalProject_Add(ck_project
 include(FetchContent)
 FetchContent_Declare(
   blake3
-  URL https://github.com/BLAKE3-team/BLAKE3/archive/refs/tags/1.8.2.tar.gz
-  URL_HASH SHA256=6b51aefe515969785da02e87befafc7fdc7a065cd3458cf1141f29267749e81f
+  URL https://github.com/BLAKE3-team/BLAKE3/archive/refs/tags/1.8.9.tar.gz
+  URL_HASH SHA256=e5c4e4cc0cf38530aa34ed9db3579e0bcfb8a130029f724196a7e8ec9be69748
   SOURCE_SUBDIR c
 )
 FetchContent_MakeAvailable(blake3)

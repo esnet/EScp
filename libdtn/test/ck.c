@@ -51,7 +51,6 @@ static inline void cpu_pause(void) {
 
 void enq(void) {
 
-  unsigned int s=64;
   struct ring_ele_t tmp;
 
   int i = 0;

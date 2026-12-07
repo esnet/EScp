@@ -243,12 +243,13 @@ pub fn escp_sender(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
     ssh_args.extend([ "--server"]);
     debug!("Executing SSH with args: {:?} ", ssh_args );
 
-    proc = Popen::create( &ssh_args, PopenConfig {
-      stdout:  Redirection::Pipe,
-      stdin:   Redirection::Pipe,
-      stderr:  Redirection::Pipe,
-      ..Default::default()
-    }).unwrap();
+    proc = Exec::cmd(ssh_args[0])
+      .args(&ssh_args[1..])
+      .stdout(Redirection::Pipe)
+      .stdin(Redirection::Pipe)
+      .stderr(Redirection::Pipe)
+      .start()
+      .unwrap();
 
     sin  = proc.stdin.as_ref().unwrap();
     sout = proc.stdout.as_ref().unwrap();
