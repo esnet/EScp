@@ -50,9 +50,17 @@ pub fn find_memfs_dir() -> PathBuf {
   std::env::temp_dir()
 }
 
-/// Create a unique temporary directory in a memory filesystem using libc::mkdtemp.
-pub fn mkdtemp_in_memfs(prefix: &str) -> io::Result<PathBuf> {
-  let base = find_memfs_dir();
+/// Prefer /dev/shm if it is a writable memory filesystem, otherwise fall back to find_memfs_dir().
+pub fn find_shm_dir() -> PathBuf {
+  let shm = Path::new("/dev/shm");
+  if is_memfs(shm) {
+    return shm.to_path_buf();
+  }
+  find_memfs_dir()
+}
+
+/// Create a unique temporary directory inside `base` using libc::mkdtemp.
+pub fn mkdtemp_in_dir(base: &Path, prefix: &str) -> io::Result<PathBuf> {
   let template_str = format!("{}/{}XXXXXX", base.display(), prefix);
   let mut template = template_str.into_bytes();
   template.push(0);
@@ -64,6 +72,81 @@ pub fn mkdtemp_in_memfs(prefix: &str) -> io::Result<PathBuf> {
 
   let c_str = unsafe { CStr::from_ptr(res) };
   Ok(PathBuf::from(c_str.to_string_lossy().into_owned()))
+}
+
+/// Create a unique temporary directory in a memory filesystem using libc::mkdtemp.
+pub fn mkdtemp_in_memfs(prefix: &str) -> io::Result<PathBuf> {
+  let base = find_memfs_dir();
+  mkdtemp_in_dir(&base, prefix)
+}
+
+/// Create a single large file sized to ~1/4 of the free space on /dev/shm (or memfs fallback).
+pub fn create_large_shm_file(prefix: &str, filename: &str) -> io::Result<(TempMemDir, u64)> {
+  let shm_base = find_shm_dir();
+  let root = mkdtemp_in_dir(&shm_base, prefix)?;
+
+  let c_path = CString::new(root.to_string_lossy().as_bytes())
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+  let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+  if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+    let err = io::Error::last_os_error();
+    let _ = fs::remove_dir_all(&root);
+    return Err(err);
+  }
+
+  let block_size = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+  let avail_bytes = (st.f_bavail as u64).saturating_mul(block_size);
+  let target_size = (avail_bytes / 4) & !4095u64;
+
+  eprintln!(
+    "Creating large file {} ({:.2} GiB) in {}",
+    filename,
+    target_size as f64 / (1024.0 * 1024.0 * 1024.0),
+    root.display()
+  );
+
+  let file_path = root.join(filename);
+  let mut file = File::create(&file_path)?;
+
+  let mut seed = 0u64;
+  unsafe {
+    file_randrd(&mut seed as *mut ::std::os::raw::c_ulong as *mut ::std::os::raw::c_void, 8);
+  }
+  if seed == 0 {
+    seed = 0x9e37_79b9_7f4a_7c15;
+  }
+
+  const CHUNK_SZ: usize = 4 * 1024 * 1024;
+  let mut buf = vec![0u8; CHUNK_SZ];
+  let mut hash = seed;
+  for chunk8 in buf.chunks_exact_mut(8) {
+    hash = unsafe { xorshift64r(hash) };
+    chunk8.copy_from_slice(&hash.to_le_bytes());
+  }
+
+  let mut remaining = target_size;
+  let mut block_idx: u64 = 0;
+  while remaining > 0 {
+    let to_write = (remaining as usize).min(CHUNK_SZ);
+    // Stamp each 4 KiB page with its unique block index so every page has distinct content.
+    let mut off = 0;
+    while off + 8 <= to_write {
+      buf[off..off + 8].copy_from_slice(&block_idx.to_le_bytes());
+      block_idx += 1;
+      off += 4096;
+    }
+    file.write_all(&buf[..to_write])?;
+    remaining -= to_write as u64;
+  }
+
+  Ok((
+    TempMemDir {
+      path: root,
+      dir_count: 1,
+      file_count: 1,
+    },
+    target_size,
+  ))
 }
 
 /// Calculate (dir_count, files_per_dir) targeting ~1/4 of available inodes

@@ -4,7 +4,7 @@ use blake3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -309,11 +309,43 @@ impl TestRunner {
         Ok(file_count)
     }
 
+    fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut hasher = blake3::Hasher::new();
+        if len <= 65536 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        } else {
+            let mut buf = vec![0u8; 4 * 1024 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
+        Ok(hasher.finalize())
+    }
+
     fn files_match(&self, a: &Path, b: &Path) -> io::Result<()> {
-        let a_fi = std::fs::read(a)?;
-        let b_fi = std::fs::read(b)?;
-        let a_hs = blake3::hash(&a_fi);
-        let b_hs = blake3::hash(&b_fi);
+        let a_len = fs::metadata(a)?.len();
+        let b_len = fs::metadata(b)?.len();
+        if a_len != b_len {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("File size mismatch: {} vs {}", a_len, b_len),
+            ));
+        }
+        let a_hs = Self::hash_file(a)?;
+        let b_hs = Self::hash_file(b)?;
         if a_hs == b_hs {
             return Ok(());
         }
@@ -358,67 +390,132 @@ fn run_scp_test_suite() {
     // Load test suite
     let suite_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_suite.toml");
     let suite_content = fs::read_to_string(suite_path).expect("Failed to read test suite");
-    let mut suite: TestSuite = toml::from_str(&suite_content).expect("Failed to parse test suite");
-
-    // Generate fixtures in a memory filesystem if fixtures_base is unset
-    let _temp_fixtures = if suite.config.fixtures_base.as_os_str().is_empty() {
-        let fixtures = escp::tst::create_memfs_test_files("escp_harness_src_", 64, 0, 4096)
-            .expect("Failed to create test fixtures in memory filesystem");
-        suite.config.fixtures_base = fixtures.path.clone();
-        Some(fixtures)
-    } else {
-        None
-    };
-
-    // Run test suite for escp and scp
-    let mut configs: Vec<(&str, TestConfig)> = vec![("escp", suite.config.clone())];
-    if Path::new("/usr/bin/scp").exists() {
-        let mut scp_config = suite.config.clone();
-        scp_config.scp_binary = PathBuf::from("/usr/bin/scp");
-        scp_config.remote_scp_binary = None;
-        configs.push(("scp", scp_config));
-    }
+    let suite: TestSuite = toml::from_str(&suite_content).expect("Failed to parse test suite");
 
     let mut results = Vec::new();
     let mut summary_lines = Vec::new();
 
-    for (label, config) in configs {
-        let dest_dir = escp::tst::mkdtemp_in_memfs(&format!("escp_harness_dst_{}_", label))
-            .expect("Failed to create destination directory in memory filesystem");
-        let _temp_dest = escp::tst::TempMemDir {
-            path: dest_dir.clone(),
-            dir_count: 0,
-            file_count: 0,
+    // Phase 1: Small/million-files test suite (scoped so fixtures are cleaned up before Phase 2)
+    {
+        // Generate fixtures in a memory filesystem if fixtures_base is unset
+        let mut phase1_config = suite.config.clone();
+        let _temp_fixtures = if phase1_config.fixtures_base.as_os_str().is_empty() {
+            let fixtures = escp::tst::create_memfs_test_files("escp_harness_src_", 64, 0, 4096)
+                .expect("Failed to create test fixtures in memory filesystem");
+            phase1_config.fixtures_base = fixtures.path.clone();
+            Some(fixtures)
+        } else {
+            None
         };
 
-        let runner = TestRunner::new(config, dest_dir);
-        let mut total_transfer_time = Duration::ZERO;
-        let mut total_files = 0usize;
+        // Run test suite for escp and scp
+        let mut configs: Vec<(&str, TestConfig)> = vec![("escp", phase1_config.clone())];
+        if Path::new("/usr/bin/scp").exists() {
+            let mut scp_config = phase1_config.clone();
+            scp_config.scp_binary = PathBuf::from("/usr/bin/scp");
+            scp_config.remote_scp_binary = None;
+            configs.push(("scp", scp_config));
+        }
 
-        for test in &suite.test {
-            eprintln!("Running [{}]: {}", label, test.name);
-            let result = runner.run_test(test);
+        for (label, config) in configs {
+            let dest_dir = escp::tst::mkdtemp_in_memfs(&format!("escp_harness_dst_{}_", label))
+                .expect("Failed to create destination directory in memory filesystem");
+            let _temp_dest = escp::tst::TempMemDir {
+                path: dest_dir.clone(),
+                dir_count: 0,
+                file_count: 0,
+            };
+
+            let runner = TestRunner::new(config, dest_dir);
+            let mut total_transfer_time = Duration::ZERO;
+            let mut total_files = 0usize;
+
+            for test in &suite.test {
+                eprintln!("Running [{}]: {}", label, test.name);
+                let result = runner.run_test(test);
+                eprintln!(
+                    "  {} in {:?} (transfer: {:.3}s, {} files)",
+                    if result.passed { "PASSED" } else { "FAILED" },
+                    result.duration,
+                    result.transfer_duration.as_secs_f64(),
+                    result.files_transferred
+                );
+                if let Some(err) = &result.error {
+                    eprintln!("  Error: {}", err);
+                }
+                total_transfer_time += result.transfer_duration;
+                total_files += result.files_transferred;
+                results.push(result);
+            }
+
+            summary_lines.push(format!(
+                "{} took {:.3} seconds to transfer {} files",
+                label,
+                total_transfer_time.as_secs_f64(),
+                total_files
+            ));
+        }
+    }
+
+    // Phase 2: Single large file test (~1/4 of free space on /dev/shm)
+    {
+        let (large_fixtures, large_size) =
+            escp::tst::create_large_shm_file("escp_large_src_", "large_file.bin")
+                .expect("Failed to create large test file in /dev/shm");
+        let shm_base = escp::tst::find_shm_dir();
+
+        let mut large_base_config = suite.config.clone();
+        large_base_config.fixtures_base = large_fixtures.path.clone();
+
+        let mut large_configs: Vec<(&str, TestConfig)> = vec![("escp", large_base_config.clone())];
+        if Path::new("/usr/bin/scp").exists() {
+            let mut scp_config = large_base_config.clone();
+            scp_config.scp_binary = PathBuf::from("/usr/bin/scp");
+            scp_config.remote_scp_binary = None;
+            large_configs.push(("scp", scp_config));
+        }
+
+        let large_test = TestCase {
+            name: "large_file_copy".to_string(),
+            flags: vec![],
+            source: "large_file.bin".to_string(),
+            destination: "<dest_host>:<dest_dir>/large_file_dest.bin".to_string(),
+            verify: "file_match".to_string(),
+            preserve_permissions: false,
+            preserve_timestamps: false,
+        };
+
+        for (label, config) in large_configs {
+            let dest_dir =
+                escp::tst::mkdtemp_in_dir(&shm_base, &format!("escp_large_dst_{}_", label))
+                    .expect("Failed to create large-file destination directory in /dev/shm");
+            let _temp_dest = escp::tst::TempMemDir {
+                path: dest_dir.clone(),
+                dir_count: 0,
+                file_count: 0,
+            };
+
+            let runner = TestRunner::new(config, dest_dir);
+            eprintln!("Running [{}]: {}", label, large_test.name);
+            let result = runner.run_test(&large_test);
             eprintln!(
-                "  {} in {:?} (transfer: {:.3}s, {} files)",
+                "  {} in {:?} (transfer: {:.3}s, {:.2} GiB)",
                 if result.passed { "PASSED" } else { "FAILED" },
                 result.duration,
                 result.transfer_duration.as_secs_f64(),
-                result.files_transferred
+                large_size as f64 / (1024.0 * 1024.0 * 1024.0)
             );
             if let Some(err) = &result.error {
                 eprintln!("  Error: {}", err);
             }
-            total_transfer_time += result.transfer_duration;
-            total_files += result.files_transferred;
+            summary_lines.push(format!(
+                "{} took {:.3} seconds to transfer 1 large file ({:.2} GiB)",
+                label,
+                result.transfer_duration.as_secs_f64(),
+                large_size as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
             results.push(result);
         }
-
-        summary_lines.push(format!(
-            "{} took {:.3} seconds to transfer {} files",
-            label,
-            total_transfer_time.as_secs_f64(),
-            total_files
-        ));
     }
 
     // Save metrics
