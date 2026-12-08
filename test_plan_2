@@ -1,0 +1,97 @@
+# SCP Feature & Behavior Test Plan (test_plan_2)
+# Format:
+#   <flag> [args]: What SCP does and how to test that SCP respects it.
+#   : What SCP does for a file/path/edge-case convention and how to test it.
+
+## Named Flags
+
+-3: Copies between two remote hosts through the local host (default in modern OpenSSH scp). Test by running `scp -3 hostA:src hostB:dst` (using localhost with distinct SSH aliases or wrapper logging) and verifying the transfer succeeds with matching checksums and data passes through the local host; also test with `-O -3` to verify batch mode is enforced on the second host.
+
+-4: Forces scp to use IPv4 addresses only. Test by passing `-4` with a hostname that resolves to both IPv4 and IPv6 (e.g., `localhost`) and verifying via `-v` or wrapper/sshd logs that only an IPv4 connection (`127.0.0.1`) is established; also test `-4` against an IPv6-only literal `[::1]` and verify it fails.
+
+-6: Forces scp to use IPv6 addresses only. Test by passing `-6` with `localhost` (when `::1` is listening) and verifying via `-v` or sshd logs that only an IPv6 connection (`::1`) is established; also test `-6` against an IPv4-only literal `127.0.0.1` and verify it fails.
+
+-A: Enables ssh-agent forwarding to the remote system (disabled by default). Test with a wrapper script (`-S`) or `-v` to verify `-A` is passed to ssh only when specified, and test remote-to-remote `-R -A` where the origin host requires the forwarded agent to authenticate to the destination host.
+
+-B: Selects batch mode so scp never prompts for passwords or passphrases. Test with valid key auth (must succeed) and against an auth setup that would normally prompt for a password (must fail immediately with non-zero exit status instead of hanging/prompting).
+
+-C: Enables compression by passing `-C` to ssh. Test by transferring a compressible file with `-C -v` and verifying in verbose output / ssh wrapper args that compression is enabled and the transferred file matches the source checksum.
+
+-c cipher: Passes the cipher selection directly to ssh. Test with a valid cipher (e.g., `-c chacha20-poly1305@openssh.com` or `-c aes128-ctr`) verifying via `-v` that the chosen cipher is negotiated and the file matches, and test with a bogus cipher name verifying scp fails with non-zero exit status.
+
+-D sftp_server_path: Connects directly to a local SFTP server program instead of invoking ssh. Test with `-D /usr/lib/openssh/sftp-server` (or a logging wrapper around sftp-server) and verify the file transfers locally without invoking ssh and matches the source checksum.
+
+-F ssh_config: Uses an alternative per-user ssh_config file. Test by creating a temporary config defining a custom `Host myalias` (pointing to `localhost`, custom `Port`/`User`/`IdentityFile`) and running `scp -F <tmp_cfg> src myalias:dst`, verifying the alias resolves and transfers; verify the same command fails without `-F`.
+
+-i identity_file: Uses the specified private key for public-key authentication. Test with `-o IdentitiesOnly=yes -B -i <valid_key>` (must succeed) and `-o IdentitiesOnly=yes -B -i <unauthorized_key>` (must fail with non-zero exit status).
+
+-J destination: Connects via one or more comma-separated ProxyJump hosts (`-J hop1` and `-J hop1,hop2`). Test with `-J localhost` (and `-J localhost,localhost`) verifying via `-v` that ssh connects through the jump host(s) and the file transfers with matching checksum.
+
+-l limit: Limits bandwidth in Kbit/s. Test by transferring a file sized so that at the chosen limit (e.g., `-l 8000` = 1 MB/s on a 10 MB file) the transfer takes ~10 seconds; verify elapsed time is within expected tolerance of `file_bits / (limit * 1000)` and the file checksum matches.
+
+-O: Forces the legacy SCP protocol instead of SFTP. Test with `-O -v` to verify legacy SCP protocol is used (e.g., `scp -t`/`scp -f` on remote rather than `sftp` subsystem), verify file transfer succeeds, and verify legacy remote shell globbing and `~` expansion behavior.
+
+-o ssh_option: Passes ssh_config(5) options to ssh (repeatable). Test with valid options (e.g., `-o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=DEBUG`) and verify ssh honors them, and test with a failing option (e.g., `-o Port=1`) to verify scp fails cleanly.
+
+-P port: Connects to the specified remote SSH port (capital P). Test against an sshd listening on a non-default port (must succeed) and against an unused port (must fail with non-zero exit status).
+
+-p: Preserves modification times (mtime), access times (atime), and file mode bits from the source. Test by creating a source file with non-default mode (e.g., `0640` or `0751`) and backdated mtime/atime, transferring with `-p` and verifying mode + mtime + atime match on destination; also test without `-p` to verify timestamps are updated to current time and permissions respect remote umask.
+
+-q: Disables the progress meter as well as ssh warning and diagnostic messages. Test by transferring a file with `-q` (including under a PTY where scp normally prints a progress bar) and verifying stdout and stderr are empty on success.
+
+-R: Copies between two remote hosts directly by connecting to the origin host and running scp there (rather than routing through local host). Test `scp -R hostA:src hostB:dst` with key/agent auth from hostA to hostB and verify transfer succeeds; also verify that specifying a port in a target `scp://host:port/path` URI with `-R` produces an error as documented in the man page.
+
+-r: Recursively copies entire directories and follows symbolic links encountered in the tree traversal. Test copying a nested directory tree with files, empty subdirs, and symlinks, verifying all files and directories arrive with matching checksums and symlinks are dereferenced.
+
+-S program: Uses the specified program instead of ssh for the encrypted connection. Test with an executable wrapper script that logs all received arguments to a temp file and execs `/usr/bin/ssh "$@"`; verify the wrapper was invoked and the transfer succeeded.
+
+-T: Disables strict filename checking when copying from a remote host to a local directory. Test a remote-to-local transfer using a wildcard/pattern or mock remote server sending a filename that strict checking rejects without `-T`, verifying it fails without `-T` and succeeds with `-T`.
+
+-v: Enables verbose debugging output from scp and ssh. Test by transferring a file with `-v` and verifying stderr contains ssh/sftp debug messages (`debug1:` lines) and the file transfers with matching checksum.
+
+-X sftp_option: Controls SFTP protocol parameters (`nrequests=value` and `buffer=value`). Test transferring a file with `-X nrequests=16 -X buffer=65536` (must succeed with matching checksum) and test with an invalid `-X` option or invalid value (must fail with non-zero exit status).
+
+## File, Path & Target Conventions
+
+: Verify that `scp foo host:bar` creates `bar` with `foo`'s contents when `bar` does not exist.
+: Verify that `scp foo host:bar` overwrites `bar` with `foo`'s contents when `bar` is an existing regular file.
+: Verify that `scp foo host:baz` copies `foo` to `baz/foo` when `baz` is an existing directory (both with and without a trailing slash `baz/`).
+: Verify that `scp foo host:baz/` errors and exits non-zero when `baz` does not exist (trailing slash requires an existing directory).
+: Verify that `scp foo host:no_such_dir/bar` errors and exits non-zero when the parent directory `no_such_dir` does not exist.
+: Verify that `scp foo bar host:baz` errors and exits non-zero if `baz` does not exist or is a regular file instead of a directory.
+: Verify that `scp foo bar host:baz` copies both `foo` and `bar` to `baz/foo` and `baz/bar` when `baz` is an existing directory.
+: Verify that `scp good missing host:baz` (one valid source, one nonexistent source) copies `good`, prints an error for `missing`, and exits non-zero.
+: Verify that `scp dir host:baz` (directory without `-r`) errors and exits non-zero without copying `dir`.
+: Verify that `scp -r dir host:newdir` (when `newdir` does not exist) creates `newdir` and places `dir`'s contents directly inside `newdir` (not `newdir/dir`).
+: Verify that `scp -r dir host:existingdir` (when `existingdir` already exists as a directory) creates `existingdir/dir` and places `dir`'s contents inside `existingdir/dir`.
+: Verify that `scp -r dir/ host:newdir` and `scp -r dir/ host:existingdir` (trailing slash on source directory) match SCP's exact directory-nesting behavior in both cases.
+: Verify that `scp -r dir host:existing_file` errors and exits non-zero when the target is an existing regular file.
+: Verify that `scp -r empty_dir host:dest` creates the empty directory on the destination.
+: Verify that `scp empty_file host:dest` transfers a 0-byte regular file and produces a 0-byte file on the destination.
+: Verify that `scp foo host:` (empty remote path) copies `foo` into the remote user's home directory (`$HOME/foo`).
+: Verify that `scp foo host:rel/path` resolves `rel/path` relative to the remote user's `$HOME`.
+: Verify that `scp foo host:~/bar` expands `~` to the remote user's home directory.
+: Verify that remote-to-local transfers (`scp host:foo local_bar` and `scp -r host:dir local_dest`) mirror the same target-existence and directory-nesting rules as local-to-remote.
+: Verify that local-to-local transfers (`scp foo bar` and `scp -r dir1 dir2`) work without invoking ssh.
+: Verify that URI syntax `scp://[user@]host[:port][/path]` works for relative paths (`scp://host/rel`), absolute paths (`scp://host//abs`), and explicit ports (`scp://host:2222//abs`).
+: Verify that a local filename containing a colon (`a:b`) is treated as a remote host unless disambiguated as `./a:b` or `/abs/path/a:b`, and that `scp ./a:b host:dest` transfers the local file successfully.
+: Verify that filenames containing spaces, single/double quotes, shell metacharacters (`$`, `;`, `&`, `*`, `?`, `[a]`), and UTF-8/Unicode characters transfer intact (and document any differences between default SFTP mode and `-O` legacy SCP mode).
+: Verify that hidden files and directories (`.dotfile`, `.dotdir/.file`) transfer properly both individually and under `-r`.
+: Verify that `--` stops option parsing so a file starting with a dash (`scp -- -dashfile host:dest`) transfers without `-dashfile` being interpreted as a flag.
+: Verify that remote wildcard expansion (`scp 'host:/tmp/dir/*.txt' local_dir/`) transfers all matching files into `local_dir/` (testing both default SFTP mode and `-O` legacy mode).
+: Verify that exit status is `0` on full success and `>0` on any error (missing source, bad host, permission denied, partial failure).
+
+## Weird & Edge-Case Filesystem Behavior
+
+: Symlink to a regular file (`scp link_to_file host:dest` and inside `scp -r`): Verify that SCP dereferences the symlink and creates a regular file on the destination with the target's contents (not a symlink).
+: Symlink to a directory inside `scp -r`: Verify that SCP follows the directory symlink and recursively copies the target directory's contents as a real directory on the destination.
+: Circular symlink loop (e.g., `dir/loop -> ..`) inside `scp -r`: Verify how SCP behaves (e.g., hits path/ELOOP limit or errors) and ensure the test detects infinite recursion or unexpected hangs.
+: Broken/dangling symlink (`ln -s /nonexistent broken`): Verify that both `scp broken host:dest` and `scp -r dir_with_broken host:dest` report an error and exit non-zero (while still copying other valid files in `-r`).
+: Hard links (two files `a` and `b` in the same directory sharing one inode): Verify that `scp -r` copies them as two separate regular files with identical content but distinct inodes on the destination (SCP does not preserve hard-link relationships).
+: Sparse files (e.g., created with `truncate`/seek with holes and non-zero data blocks): Verify that the transferred file has the exact same logical size and blake3 checksum on the destination.
+: Special files (FIFO/named pipe, Unix domain socket) inside a directory copied with `scp -r`: Verify that SCP rejects or skips non-regular special files with an error rather than hanging indefinitely trying to read a FIFO.
+: Unreadable source file (`chmod 0000 src`): Verify that SCP reports permission denied and exits non-zero without creating a corrupt destination file.
+: Read-only destination file (`chmod 0444 dest`) and read-only destination directory (`chmod 0555 dir`): Verify that SCP fails with permission denied and exits non-zero.
+: Special permission bits (setuid `04755`, setgid `02755`, sticky `01755`) with and without `-p`: Verify whether mode bits are preserved with `-p` and masked/stripped without `-p`.
+: Self-overwrite (`scp /tmp/foo localhost:/tmp/foo` where source and destination are the same file): Verify whether SCP truncates/corrupts the file or detects it, documenting the exact behavior.
+: Very long filenames (near `NAME_MAX` = 255 bytes) and deeply nested directory paths (near `PATH_MAX` = 4096 bytes) under `-r`: Verify that valid paths near OS limits transfer cleanly and overly long paths fail with a clear error.

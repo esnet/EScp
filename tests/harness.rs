@@ -1,5 +1,9 @@
 // use scp_test_harness::{save_metrics, TestRunner, TestSuite};
 use anyhow::{anyhow, Result};
+
+#[cfg(feature = "feature_parity")]
+#[path = "harness/parity.rs"]
+mod parity;
 use blake3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -385,6 +389,7 @@ pub fn save_metrics(results: &[TestResult], path: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "feature_parity")]
 #[test]
 fn run_scp_test_suite() {
     // Load test suite
