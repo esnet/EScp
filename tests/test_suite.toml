@@ -13,6 +13,6 @@ verify = "file_match"
 [[test]]
 name = "recursive_directory"
 flags = ["-r"]
-source = "01/"
+source = "."
 destination = "<dest_host>:<dest_dir>/small_files_dest"
 verify = "directory_match"

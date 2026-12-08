@@ -16,7 +16,7 @@ pub struct TestSuite {
     pub test: Vec<TestCase>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TestConfig {
     pub scp_binary: PathBuf,
     pub remote_scp_binary: Option<String>,
@@ -40,8 +40,11 @@ pub struct TestCase {
 #[derive(Debug, Serialize)]
 pub struct TestResult {
     pub name: String,
+    pub binary: String,
     pub passed: bool,
     pub duration: Duration,
+    pub transfer_duration: Duration,
+    pub files_transferred: usize,
     pub error: Option<String>,
     pub timestamp: SystemTime,
 }
@@ -56,29 +59,48 @@ impl TestRunner {
         Self { config, dest_dir }
     }
 
+    fn binary_label(&self) -> String {
+        if self.config.scp_binary.as_os_str().is_empty() {
+            return "escp".to_string();
+        }
+        self.config
+            .scp_binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("scp")
+            .to_string()
+    }
+
     pub fn run_test(&self, test: &TestCase) -> TestResult {
         let start = Instant::now();
         let timestamp = SystemTime::now();
+        let binary = self.binary_label();
 
         match self.run_test_inner(test) {
-            Ok(_) => TestResult {
+            Ok((transfer_duration, files_transferred)) => TestResult {
                 name: test.name.clone(),
+                binary,
                 passed: true,
                 duration: start.elapsed(),
+                transfer_duration,
+                files_transferred,
                 error: None,
                 timestamp,
             },
             Err(e) => TestResult {
                 name: test.name.clone(),
+                binary,
                 passed: false,
                 duration: start.elapsed(),
+                transfer_duration: Duration::ZERO,
+                files_transferred: 0,
                 error: Some(e.to_string()),
                 timestamp,
             },
         }
     }
 
-    fn run_test_inner(&self, test: &TestCase) -> Result<()> {
+    fn run_test_inner(&self, test: &TestCase) -> Result<(Duration, usize)> {
         // Build command
         let mut scp_binary = self.config.scp_binary.clone();
 
@@ -104,7 +126,11 @@ impl TestRunner {
 
         cmd.args(&test.flags);
 
-        let source = self.config.fixtures_base.join(&test.source);
+        let source = if test.source.is_empty() || test.source == "." {
+            self.config.fixtures_base.clone()
+        } else {
+            self.config.fixtures_base.join(&test.source)
+        };
         let dest = test
             .destination
             .replace("<dest_host>", &self.config.dest_host)
@@ -120,8 +146,10 @@ impl TestRunner {
 
         println!("Running Command: {:?}", cmd);
 
-        // Execute
+        // Execute and time the transfer
+        let transfer_start = Instant::now();
         let output = cmd.output()?;
+        let transfer_duration = transfer_start.elapsed();
 
         if !output.status.success() {
             return Err(anyhow!(
@@ -134,7 +162,7 @@ impl TestRunner {
 
         // Run verification
         let verify_res = match test.verify.as_str() {
-            "file_match" => self.verify_file_match(&source, &dest_path),
+            "file_match" => self.verify_file_match(&source, &dest_path).map(|()| 1usize),
             "directory_match" => self.verify_directory_match(
                 &source,
                 &dest_path,
@@ -144,7 +172,7 @@ impl TestRunner {
             _ => Err(anyhow!("Unknown verification type: {}", test.verify)),
         };
 
-        verify_res.map_err(|e| {
+        let files_transferred = verify_res.map_err(|e| {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stdout.is_empty() && stderr.is_empty() {
@@ -152,7 +180,9 @@ impl TestRunner {
             } else {
                 anyhow!("{} (stdout: {}, stderr: {})", e, stdout.trim(), stderr.trim())
             }
-        })
+        })?;
+
+        Ok((transfer_duration, files_transferred))
     }
 
     fn extract_dest_path(&self, dest: &str) -> Result<PathBuf> {
@@ -175,7 +205,7 @@ impl TestRunner {
         dest: &Path,
         check_permissions: bool,
         check_timestamps: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let effective_dest = match source.file_name() {
             Some(name) if dest.join(name).is_dir() && !source.join(name).is_dir() => dest.join(name),
             _ => dest.to_path_buf(),
@@ -183,6 +213,7 @@ impl TestRunner {
 
         let source_files = self.collect_file_tree(source)?;
         let dest_files = self.collect_file_tree(&effective_dest)?;
+        let file_count = source_files.len();
 
         if source_files.len() != dest_files.len() {
             return Err(anyhow!(
@@ -192,53 +223,90 @@ impl TestRunner {
             ));
         }
 
-        for (rel_path, source_info) in source_files {
-            let dest_info = dest_files
-                .get(&rel_path)
-                .ok_or_else(|| anyhow!("Missing file: {}", rel_path.display()))?;
+        let source_vec: Vec<(PathBuf, FileInfo)> = source_files.into_iter().collect();
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(source_vec.len().max(1));
+        let chunk_size = (source_vec.len() + num_threads - 1) / num_threads;
 
-            if let Ok(()) = self.files_match(&source_info.path, &dest_info.path) {
-            } else {
-                return Err(anyhow!("Content mismatch: {}", rel_path.display()));
-            }
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            for chunk in source_vec.chunks(chunk_size.max(1)) {
+                let dest_files = &dest_files;
+                let first_err = &first_err;
+                s.spawn(move || {
+                    for (rel_path, source_info) in chunk {
+                        if first_err.lock().unwrap().is_some() {
+                            return;
+                        }
+                        let dest_info = match dest_files.get(rel_path) {
+                            Some(info) => info,
+                            None => {
+                                *first_err.lock().unwrap() =
+                                    Some(anyhow!("Missing file: {}", rel_path.display()));
+                                return;
+                            }
+                        };
 
-            if check_permissions {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let source_perms = source_info.metadata.permissions().mode() & 0o777;
-                    let dest_perms = dest_info.metadata.permissions().mode() & 0o777;
-                    if source_perms != dest_perms {
-                        return Err(anyhow!(
-                            "Permission mismatch for {}: {:o} vs {:o}",
-                            rel_path.display(),
-                            source_perms,
-                            dest_perms
-                        ));
+                        if self.files_match(&source_info.path, &dest_info.path).is_err() {
+                            *first_err.lock().unwrap() =
+                                Some(anyhow!("Content mismatch: {}", rel_path.display()));
+                            return;
+                        }
+
+                        if check_permissions {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let source_perms = source_info.metadata.permissions().mode() & 0o777;
+                                let dest_perms = dest_info.metadata.permissions().mode() & 0o777;
+                                if source_perms != dest_perms {
+                                    *first_err.lock().unwrap() = Some(anyhow!(
+                                        "Permission mismatch for {}: {:o} vs {:o}",
+                                        rel_path.display(),
+                                        source_perms,
+                                        dest_perms
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+
+                        if check_timestamps {
+                            let res: Result<()> = (|| {
+                                let source_time = source_info.metadata.modified()?;
+                                let dest_time = dest_info.metadata.modified()?;
+                                let diff = if source_time > dest_time {
+                                    source_time.duration_since(dest_time).unwrap_or_default()
+                                } else {
+                                    dest_time.duration_since(source_time).unwrap_or_default()
+                                };
+
+                                if diff > Duration::from_secs(2) {
+                                    return Err(anyhow!(
+                                        "Timestamp mismatch for {}: {:?}",
+                                        rel_path.display(),
+                                        diff
+                                    ));
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = res {
+                                *first_err.lock().unwrap() = Some(e);
+                                return;
+                            }
+                        }
                     }
-                }
+                });
             }
+        });
 
-            if check_timestamps {
-                let source_time = source_info.metadata.modified()?;
-                let dest_time = dest_info.metadata.modified()?;
-                let diff = if source_time > dest_time {
-                    source_time.duration_since(dest_time).unwrap_or_default()
-                } else {
-                    dest_time.duration_since(source_time).unwrap_or_default()
-                };
-
-                if diff > Duration::from_secs(2) {
-                    return Err(anyhow!(
-                        "Timestamp mismatch for {}: {:?}",
-                        rel_path.display(),
-                        diff
-                    ));
-                }
-            }
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
         }
 
-        Ok(())
+        Ok(file_count)
     }
 
     fn files_match(&self, a: &Path, b: &Path) -> io::Result<()> {
@@ -302,32 +370,55 @@ fn run_scp_test_suite() {
         None
     };
 
-    // Create unique destination directory in memory filesystem (cleaned up on drop)
-    let dest_dir = escp::tst::mkdtemp_in_memfs("escp_harness_dst_")
-        .expect("Failed to create destination directory in memory filesystem");
-    let _temp_dest = escp::tst::TempMemDir {
-        path: dest_dir.clone(),
-        dir_count: 0,
-        file_count: 0,
-    };
+    // Run test suite for escp and scp
+    let mut configs: Vec<(&str, TestConfig)> = vec![("escp", suite.config.clone())];
+    if Path::new("/usr/bin/scp").exists() {
+        let mut scp_config = suite.config.clone();
+        scp_config.scp_binary = PathBuf::from("/usr/bin/scp");
+        scp_config.remote_scp_binary = None;
+        configs.push(("scp", scp_config));
+    }
 
-    // Create runner
-    let runner = TestRunner::new(suite.config, dest_dir);
-
-    // Run all tests
     let mut results = Vec::new();
-    for test in suite.test {
-        eprintln!("Running: {}", test.name);
-        let result = runner.run_test(&test);
-        eprintln!(
-            "  {} in {:?}",
-            if result.passed { "PASSED" } else { "FAILED" },
-            result.duration
-        );
-        if let Some(err) = &result.error {
-            eprintln!("  Error: {}", err);
+    let mut summary_lines = Vec::new();
+
+    for (label, config) in configs {
+        let dest_dir = escp::tst::mkdtemp_in_memfs(&format!("escp_harness_dst_{}_", label))
+            .expect("Failed to create destination directory in memory filesystem");
+        let _temp_dest = escp::tst::TempMemDir {
+            path: dest_dir.clone(),
+            dir_count: 0,
+            file_count: 0,
+        };
+
+        let runner = TestRunner::new(config, dest_dir);
+        let mut total_transfer_time = Duration::ZERO;
+        let mut total_files = 0usize;
+
+        for test in &suite.test {
+            eprintln!("Running [{}]: {}", label, test.name);
+            let result = runner.run_test(test);
+            eprintln!(
+                "  {} in {:?} (transfer: {:.3}s, {} files)",
+                if result.passed { "PASSED" } else { "FAILED" },
+                result.duration,
+                result.transfer_duration.as_secs_f64(),
+                result.files_transferred
+            );
+            if let Some(err) = &result.error {
+                eprintln!("  Error: {}", err);
+            }
+            total_transfer_time += result.transfer_duration;
+            total_files += result.files_transferred;
+            results.push(result);
         }
-        results.push(result);
+
+        summary_lines.push(format!(
+            "{} took {:.3} seconds to transfer {} files",
+            label,
+            total_transfer_time.as_secs_f64(),
+            total_files
+        ));
     }
 
     // Save metrics
@@ -337,6 +428,9 @@ fn run_scp_test_suite() {
     let passed = results.iter().filter(|r| r.passed).count();
     let total = results.len();
     eprintln!("\n{}/{} tests passed", passed, total);
+    for line in &summary_lines {
+        eprintln!("{}", line);
+    }
 
     // Assert all tests passed
     assert_eq!(passed, total, "Some tests failed");

@@ -34,7 +34,7 @@ def calc_file_plan(root, dir_count=DIR_COUNT, file_sz_max=FILE_SZ_MAX):
   avail_bytes = st.f_bavail * block_size
 
   bytes_per_file = max(file_sz_max, 4096)
-  target_by_space = (avail_bytes // 8) // bytes_per_file
+  target_by_space = (avail_bytes // 4) // bytes_per_file
   target_by_inodes = avail_inodes // 4
 
   if target_by_inodes > 0 and target_by_space > 0:

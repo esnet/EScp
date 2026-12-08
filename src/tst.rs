@@ -82,8 +82,10 @@ pub fn calc_memfs_file_plan(dir: &Path, file_sz_max: u32, dir_count: u32) -> io:
   let avail_bytes = (st.f_bavail as u64).saturating_mul(block_size);
 
   // On tmpfs each non-empty file <= 4 KiB occupies at least one 4 KiB page.
+  // Target ~1/4 of available inodes, while keeping a single copy <= 1/4 of available space
+  // so source + destination fit safely within half of the memory filesystem.
   let bytes_per_file = (file_sz_max as u64).max(4096);
-  let target_by_space = (avail_bytes / 8) / bytes_per_file;
+  let target_by_space = (avail_bytes / 4) / bytes_per_file;
   let target_by_inodes = avail_inodes / 4;
 
   let total_files = if target_by_inodes > 0 && target_by_space > 0 {
