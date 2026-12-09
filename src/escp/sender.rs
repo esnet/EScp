@@ -11,7 +11,20 @@ static GLOBAL_FILEOPEN_CLEANUP: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_FILEOPEN_TAIL:    AtomicU64 = AtomicU64::new(0);
 static GLOBAL_FILEOPEN_ID:      AtomicU64 = AtomicU64::new(0);
 static GLOBAL_FILEOPEN_MASK:    AtomicU64 = AtomicU64::new(0);
+static GLOBAL_FILEOPEN_ERRORS:  AtomicU64 = AtomicU64::new(0);
 static GLOBAL_FINO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn reset_fileopen_state() {
+  GLOBAL_FILEOPEN_CLEANUP.store(0, SeqCst);
+  GLOBAL_FILEOPEN_TAIL.store(0, SeqCst);
+  GLOBAL_FILEOPEN_ID.store(0, SeqCst);
+  GLOBAL_FILEOPEN_MASK.store(0, SeqCst);
+  GLOBAL_FILEOPEN_ERRORS.store(0, SeqCst);
+}
+
+pub fn fileopen_error_count() -> u64 {
+  GLOBAL_FILEOPEN_ERRORS.load(SeqCst)
+}
 
 pub struct DestParts {
   pub user: Option<String>,
@@ -558,7 +571,8 @@ pub fn escp_sender(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
   }
 
   thread::sleep(std::time::Duration::from_millis(25)); // Pause for logs
-  process::exit(0); // Don't wait for threads
+  let exit_code = if GLOBAL_FILEOPEN_ERRORS.load(SeqCst) > 0 { 1 } else { 0 };
+  process::exit(exit_code); // Don't wait for threads
 }
 
 fn handle_msg_from_receiver(
@@ -948,6 +962,7 @@ pub fn iterate_file_worker(
 
     if exit_ready {
       _ = GLOBAL_FILEOPEN_MASK.fetch_and(!(1 << id), SeqCst);
+      exit_ready = false;
       debug!("iterate_file_worker: Worker {} is unready", id);
     }
 
@@ -955,6 +970,7 @@ pub fn iterate_file_worker(
     if path.to_str().unwrap() == "" {
       info!("iterate_file_worker: Ignoring p={:?} f={:?}, not on disk", prefix, filename);
       eprintln!("iterate_file_worker: Ignoring p={:?} f={:?}, not on disk", prefix, filename);
+      GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
       continue;
     }
     if ! path.starts_with(prefix.clone()) {
@@ -970,6 +986,7 @@ pub fn iterate_file_worker(
     unsafe {
       let mut st: stat = std::mem::zeroed();
 
+      let mut open_failed = false;
       loop {
         if direct_mode {
           fd = open(c_str.as_ptr(), (*args.args).flags | libc::O_DIRECT, mode);
@@ -992,16 +1009,24 @@ pub fn iterate_file_worker(
                    std::io::Error::last_os_error() );
           eprintln!("trying to open {:?} {:?}", c_str,
                      std::io::Error::last_os_error() );
-          return;
+          GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
+          open_failed = true;
+          break;
         }
 
         break;
+      }
+
+      if open_failed {
+        continue;
       }
 
       let res = ((*(*(args.args)).fob).fstat.unwrap())( fd, &mut st as * mut _ );
       if res == -1 {
         error!("trying to stat {:?} {}", c_str,
                   std::io::Error::last_os_error().raw_os_error().unwrap() );
+        _ = close_fd(fd);
+        GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
         continue;
       }
 
@@ -1094,6 +1119,8 @@ fn iterate_files ( flags: &EScp_Args,
   let msg_out;
   let mut files_ok:u64=0;
   let (files_in, files_out) = crossbeam_channel::bounded(15000);
+
+  reset_fileopen_state();
 
   {
     // Spawn helper threads

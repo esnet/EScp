@@ -9,13 +9,16 @@ Guidelines and reference for AI coding agents working in the EScp repository.
    - Do **not** add inline `#[cfg(test)]` modules inside `src/` files—keep tests in `tests/test.rs` to match the existing project convention.
    - For OpenSSH `scp` parity fixes, also run the corresponding parity test(s) in `tests/harness/parity.rs`.
 3. **Keep dependencies minimal.** Prefer Rust `std` and existing dependencies in `Cargo.toml` (such as `libc`, `flatbuffers`, `crossbeam-channel`, `zstd-safe`) over adding new crates.
-4. **Changelog** All agent changes should be listed in Change log in the format of:
+4. **Changes.md** All agent changes should be listed in Change log with the format:
 
   ```
-  Change: What is being changed
+  Change: Several word description of fix
   Why: Rationale (i.e. ticket), or something else
   Who: Agent name and model
-  Description: Long form description of change
+  When: datetimestamp with TZ
+  Description:
+  Long form description of change. Typically no more than two or three sentances.
+
   ```
 
   

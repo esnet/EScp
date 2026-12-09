@@ -304,6 +304,8 @@ pub fn iterate_dir( dir_root: String ) -> bool {
     (*args).flags = libc::O_RDONLY;
   }
 
+  escp::sender::reset_fileopen_state();
+
   let (files_in, files_out) = crossbeam_channel::bounded(15000);
   let (dir_in, dir_out) = crossbeam_channel::unbounded();
   let (msg_in, msg_out) = crossbeam_channel::bounded(400);
