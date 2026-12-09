@@ -12,6 +12,44 @@ mod tests {
     }
 
     #[test]
+    #[timeout(300)]
+    fn test_expand_tilde_non_tilde() {
+      assert_eq!(escp::receiver::expand_tilde(""), "");
+      assert_eq!(escp::receiver::expand_tilde("foo/bar"), "foo/bar");
+      assert_eq!(escp::receiver::expand_tilde("/tmp/~/bar"), "/tmp/~/bar");
+      assert_eq!(escp::receiver::expand_tilde("./~/bar"), "./~/bar");
+    }
+
+    #[test]
+    #[timeout(300)]
+    fn test_expand_tilde_current_user() {
+      let home = std::env::var("HOME").expect("HOME should be set");
+      let home_trimmed = home.trim_end_matches('/');
+      assert_eq!(escp::receiver::expand_tilde("~"), home);
+      assert_eq!(escp::receiver::expand_tilde("~/"), format!("{}/", home_trimmed));
+      assert_eq!(
+        escp::receiver::expand_tilde("~/foo/bar.tmp"),
+        format!("{}/foo/bar.tmp", home_trimmed)
+      );
+    }
+
+    #[test]
+    #[timeout(300)]
+    fn test_expand_tilde_named_user() {
+      let root_expanded = escp::receiver::expand_tilde("~root");
+      assert_ne!(root_expanded, "~root");
+      assert!(root_expanded.starts_with('/'));
+      assert_eq!(
+        escp::receiver::expand_tilde("~root/sub/file"),
+        format!("{}/sub/file", root_expanded.trim_end_matches('/'))
+      );
+      assert_eq!(
+        escp::receiver::expand_tilde("~escp_no_such_user_xyz/foo"),
+        "~escp_no_such_user_xyz/foo"
+      );
+    }
+
+    #[test]
     #[timeout(300000)]
     fn test_file_operations() {
       let temp_dir = escp::tst::create_memfs_test_files("escp_test_", 64, 0, 4096)

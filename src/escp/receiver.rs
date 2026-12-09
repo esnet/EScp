@@ -1,5 +1,109 @@
 use super::*;
 
+fn pw_dir_from_uid(uid: libc::uid_t) -> Option<String> {
+  let init_sz = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+  let mut buf_sz = if init_sz > 0 { init_sz as usize } else { 16384 };
+  let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+
+  loop {
+    let mut buf = vec![0u8; buf_sz];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let ret = unsafe {
+      libc::getpwuid_r(
+        uid,
+        pwd.as_mut_ptr(),
+        buf.as_mut_ptr() as *mut libc::c_char,
+        buf.len(),
+        &mut result,
+      )
+    };
+    if ret == libc::ERANGE && buf_sz < 1024 * 1024 {
+      buf_sz *= 2;
+      continue;
+    }
+    if ret == 0 && !result.is_null() {
+      let pw_dir = unsafe { (*result).pw_dir };
+      if !pw_dir.is_null() {
+        return unsafe { CStr::from_ptr(pw_dir) }
+          .to_str()
+          .ok()
+          .filter(|s| !s.is_empty())
+          .map(|s| s.to_string());
+      }
+    }
+    return None;
+  }
+}
+
+fn pw_dir_from_name(user: &str) -> Option<String> {
+  let c_user = CString::new(user).ok()?;
+  let init_sz = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+  let mut buf_sz = if init_sz > 0 { init_sz as usize } else { 16384 };
+  let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+
+  loop {
+    let mut buf = vec![0u8; buf_sz];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let ret = unsafe {
+      libc::getpwnam_r(
+        c_user.as_ptr(),
+        pwd.as_mut_ptr(),
+        buf.as_mut_ptr() as *mut libc::c_char,
+        buf.len(),
+        &mut result,
+      )
+    };
+    if ret == libc::ERANGE && buf_sz < 1024 * 1024 {
+      buf_sz *= 2;
+      continue;
+    }
+    if ret == 0 && !result.is_null() {
+      let pw_dir = unsafe { (*result).pw_dir };
+      if !pw_dir.is_null() {
+        return unsafe { CStr::from_ptr(pw_dir) }
+          .to_str()
+          .ok()
+          .filter(|s| !s.is_empty())
+          .map(|s| s.to_string());
+      }
+    }
+    return None;
+  }
+}
+
+/// Expand a leading `~` or `~user` prefix following POSIX 2.6.1 / OpenSSH rules.
+/// Unrecognized users or non-tilde paths are returned unchanged.
+pub fn expand_tilde(path: &str) -> String {
+  let Some(rest) = path.strip_prefix('~') else {
+    return path.to_string();
+  };
+
+  let (user, suffix) = match rest.find('/') {
+    Some(idx) => (&rest[..idx], &rest[idx..]),
+    None => (rest, ""),
+  };
+
+  let home = if user.is_empty() {
+    std::env::var("HOME")
+      .ok()
+      .filter(|s| !s.is_empty())
+      .or_else(|| pw_dir_from_uid(unsafe { libc::getuid() }))
+  } else {
+    pw_dir_from_name(user)
+  };
+
+  match home {
+    Some(home) => {
+      if suffix.starts_with('/') {
+        format!("{}{}", home.trim_end_matches('/'), suffix)
+      } else {
+        home
+      }
+    }
+    None => path.to_string(),
+  }
+}
+
 fn start_receiver( args: logging::dtn_args_wrapper ) {
   debug!("start_receiver started");
 
@@ -715,8 +819,14 @@ pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
         None => { is_filecompletion = true; "" },
       };
 
+      let expanded_root = if !is_filecompletion && !root.is_empty() {
+        expand_tilde(root)
+      } else {
+        String::new()
+      };
+
       if !is_filecompletion {
-        debug!("Root set to: {}", root);
+        debug!("Root set to: {}", expanded_root);
       } else {
         debug!("Got file completions");
       }
@@ -724,10 +834,14 @@ pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
       for entry in fs.files().unwrap() {
         if !is_filecompletion {
           let filename = entry.name().unwrap();
-          let full_path = if root.is_empty() {
-            filename.to_string()
+          let full_path = if expanded_root.is_empty() {
+            if let Some((dest, src_name)) = filename.split_once('\0') {
+              format!("{}\0{}", expand_tilde(dest), src_name)
+            } else {
+              expand_tilde(filename)
+            }
           } else {
-            format!("{}/{}", root, filename)
+            format!("{}/{}", expanded_root.trim_end_matches('/'), filename)
           };
 
           // let fi = files_hash.get_mut( &entry.fino() ).unwrap_or_default();
@@ -820,5 +934,6 @@ pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
   thread::sleep(std::time::Duration::from_millis(150)); // Wait: queues to clear
 
 }
+
 
 
