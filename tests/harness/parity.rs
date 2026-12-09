@@ -20,6 +20,13 @@ use walkdir::WalkDir;
 const SCP_BIN: &str = "/usr/bin/scp";
 const ESCP_BIN: &str = env!("CARGO_BIN_EXE_escp");
 
+/// Serializes parity tests so concurrent runs do not collide on EScp's default ports (1232-1242).
+static PARITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn acquire_parity_lock() -> std::sync::MutexGuard<'static, ()> {
+    PARITY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Temporary workspace with `src/` and `dst/` directories in a memory filesystem.
 /// Restores permissions before removing on Drop so chmod 0000/0444/0555 tests clean up cleanly.
 struct ParityWorkspace {
@@ -366,6 +373,7 @@ where
     S: Fn(&ParityWorkspace),
     A: Fn(&ParityWorkspace) -> Vec<String>,
 {
+    let _guard = acquire_parity_lock();
     let scp_ws = ParityWorkspace::new(&format!("escp_par_scp_{}_", name));
     setup(&scp_ws);
     let scp_args = make_args(&scp_ws);
@@ -1332,6 +1340,7 @@ fn test_70_empty_file() {
 /// Line 71: `scp foo host:` (empty remote path) copies `foo` into the remote user's `$HOME/foo`.
 #[test]
 fn test_71_empty_remote_path_home() {
+    let _guard = acquire_parity_lock();
     let home = PathBuf::from(std::env::var("HOME").expect("HOME not set"));
     let pid = std::process::id();
     let scp_name = format!("escp_par_l71_scp_{}.tmp", pid);
@@ -1386,6 +1395,7 @@ fn test_71_empty_remote_path_home() {
 /// Line 72: `scp foo host:rel/path` resolves `rel/path` relative to the remote user's `$HOME`.
 #[test]
 fn test_72_relative_remote_path() {
+    let _guard = acquire_parity_lock();
     let home = PathBuf::from(std::env::var("HOME").expect("HOME not set"));
     let pid = std::process::id();
     let scp_rel = format!("escp_par_l72_scp_{}.tmp", pid);
@@ -1439,6 +1449,7 @@ fn test_72_relative_remote_path() {
 /// Line 73: `scp foo host:~/bar` expands `~` to the remote user's `$HOME`.
 #[test]
 fn test_73_tilde_remote_path() {
+    let _guard = acquire_parity_lock();
     let home = PathBuf::from(std::env::var("HOME").expect("HOME not set"));
     let pid = std::process::id();
     let scp_name = format!("escp_par_l73_scp_{}.tmp", pid);

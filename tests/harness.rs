@@ -392,6 +392,7 @@ pub fn save_metrics(results: &[TestResult], path: &str) -> Result<()> {
 #[cfg(feature = "feature_parity")]
 #[test]
 fn run_scp_test_suite() {
+    let _guard = parity::acquire_parity_lock();
     // Load test suite
     let suite_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_suite.toml");
     let suite_content = fs::read_to_string(suite_path).expect("Failed to read test suite");

@@ -1,0 +1,181 @@
+# Feature Parity Test Failures (27 passed, 35 failed out of 62)
+
+---
+
+## parity::test_8_flag_3
+- **Why it failed:** `escp -3 localhost:<src> localhost:<dst>` exited with status 1 (`Could not open file='localhost:/tmp/...': No such file or directory`), whereas `scp -3` succeeded (exit 0). EScp currently treats the source argument as a local path and has `-3` marked as `TODO`.
+- **What is needed to fix:** Implement remote-to-remote copy via local host (spawn receiver/sender or relay through local host when both source and destination contain `host:path`).
+- **Complexity:** High (requires new control/data relay architecture or pull+push mode).
+
+## parity::test_16_flag_B
+- **Why it failed:** On the failing subtest (`-B -o PubkeyAuthentication=no`), SSH rejected auth as expected, and EScp printed `Remote server returned an error ...`, but `src/escp/sender.rs:354` simply `return`ed so EScp exited with status `0` instead of non-zero (`scp` exited `255`).
+- **What is needed to fix:** Return a non-zero exit code (e.g., `process::exit(1)`) in `src/escp/sender.rs:354` (and any similar error-return paths) when SSH or remote startup fails.
+- **Complexity:** Trivial (a few lines in `src/escp/sender.rs`).
+
+## parity::test_20_flag_c_cipher
+- **Why it failed:** Valid cipher (`-c aes128-ctr`) passed, but on invalid cipher (`-c no-such-cipher-xyz`), SSH failed with `Unknown cipher type` and EScp exited `0` instead of non-zero (`scp` exited `255`), due to the same `return` at `src/escp/sender.rs:354`.
+- **What is needed to fix:** Exit non-zero on SSH failure in `src/escp/sender.rs:354`.
+- **Complexity:** Trivial (same fix as `test_16_flag_B`).
+
+## parity::test_22_flag_D_sftp_server
+- **Why it failed:** `-D` has conflicting meanings: in OpenSSH `scp`, `-D` specifies a local `sftp-server` binary; in EScp, `-D` specifies the remote `escp` binary path. Passing `-D /usr/lib/openssh/sftp-server` caused EScp to invoke `sftp-server` remotely over SSH with EScp flags, failing to transfer (and exiting `0`).
+- **What is needed to fix:** Either keep `-D` as an intentional EScp divergence (document it / exclude from SCP parity) or rename EScp's remote-binary flag (e.g., `--escp` only) and support/reject `-D` appropriately. Also fix the exit-0 bug on remote failure.
+- **Complexity:** Low if documenting/renaming the flag; High if actually supporting local SFTP server protocol.
+
+## parity::test_24_flag_F_ssh_config
+- **Why it failed:** EScp passed `-F <ssh_config>` to SSH (which resolved `escp_parity_alias` to `localhost`), but then `libdtn/src/args.c:147` tried to DNS-resolve the raw alias `escp_parity_alias` directly for the data-plane TCP connection (`Temporary failure in name resolution`) and exited `0` without transferring.
+- **What is needed to fix:** Resolve the effective remote `HostName` (e.g., via `ssh -G -F <cfg> <alias>` or using the connected peer IP reported by the receiver over the SSH control channel) instead of passing the unexpanded SSH alias to `getaddrinfo()` in `libdtn`. Also exit non-zero on error.
+- **Complexity:** Medium (small Rust/SSH integration change to resolve `HostName` or receive the peer address from the control channel).
+
+## parity::test_28_flag_J_jump_host
+- **Why it failed:** Both `scp` and `escp` hit `jumphost loop via localhost` from SSH, so both failed to connect, but `scp` exited `255` while `escp` exited `0` (same `src/escp/sender.rs:354` bug). Note: testing a working jump host also requires a non-looping second hop or alias, plus data-plane reachability.
+- **What is needed to fix:** Exit non-zero on SSH error in `src/escp/sender.rs:354`. (If data-plane traffic also needs to traverse `-J`, that would additionally require TCP forwarding/tunneling.)
+- **Complexity:** Trivial for exit-code parity; High if data-plane tunneling through jump hosts is desired.
+
+## parity::test_30_flag_l_limit
+- **Why it failed:** `scp -l 8000` transferred 2 MiB in 2.31s (`8000` Kbit/s = 1 MB/s). `escp -l 8000` timed out after 30s because `int_from_human("8000")` interpreted `8000` as **8000 bytes/sec** (64 Kbit/s) per thread via `SO_MAX_PACING_RATE` instead of **8000 Kbit/s**, causing the transfer drain to take ~256s.
+- **What is needed to fix:** Decide on SCP unit parity for `-l`: when `-l` is a plain integer (no unit suffix), interpret it as Kbit/s (divided across `thread_count`) to match `scp -l`, while optionally keeping human suffixes like `100M` / `100Mbit`.
+- **Complexity:** Low (update `-l` parsing in `src/escp.rs` and divide pacing across threads).
+
+## parity::test_34_flag_o_ssh_option
+- **Why it failed:** Valid `-o ConnectTimeout=5` passed, but `-o Port=1` still succeeded in EScp (exit `0`, file transferred!) while `scp` failed with `Connection refused` (exit `255`). EScp unconditionally passes `-p 22` to `ssh` before `-o Port=1`, and in OpenSSH the first port option wins, so `-o Port=1` was ignored.
+- **What is needed to fix:** Only pass `-p <port>` to `ssh` when the user explicitly specified `-P <port>` (change `ssh_port` to `Option<u16>`), and support repeatable `-o` flags (`Vec<String>` instead of single `String`).
+- **Complexity:** Low (small change in `src/escp.rs` and `src/escp/sender.rs`).
+
+## parity::test_36_flag_P_port
+- **Why it failed:** `-P 22` passed, but on `-P 1` (closed port), SSH returned `Connection refused` and EScp exited `0` instead of non-zero (`scp` exited `255`), due to `src/escp/sender.rs:354`.
+- **What is needed to fix:** Exit non-zero on SSH failure in `src/escp/sender.rs:354`.
+- **Complexity:** Trivial (same fix as `test_16_flag_B`).
+
+## parity::test_40_flag_q_quiet
+- **Why it failed:** With `-q`, `scp` produced completely empty stdout, while `escp` still printed `Complete\n` to stdout because `src/escp/sender.rs:552` writes `"\rComplete\n"` unconditionally without checking `if !flags.quiet`.
+- **What is needed to fix:** Guard the `"\rComplete\n"` write at `src/escp/sender.rs:552` with `if !flags.quiet`.
+- **Complexity:** Trivial (1-line fix in `src/escp/sender.rs`).
+
+## parity::test_42_flag_R_remote_direct
+- **Why it failed:** `escp -R localhost:<src> localhost:<dst>` exited `1` (`Could not open file='localhost:/tmp/...'`), whereas `scp -R` succeeded. `-R` is currently a hidden no-op compatibility flag in `src/escp.rs:323`.
+- **What is needed to fix:** Implement remote-to-remote direct transfer by SSHing to the origin host and invoking `escp` there targeting the destination host.
+- **Complexity:** Medium (parse two remote specs, construct and run remote `escp` command over SSH, propagate exit code/output).
+
+## parity::test_44_flag_r_recursive
+- **Why it failed:** Three distinct discrepancies on `escp -r src/tree localhost:dst/out` (where `dst/out` does not exist):
+  1. **Directory nesting:** `scp` created `out/a.txt`, whereas `escp` created `out/tree/a.txt`.
+  2. **Empty subdirectory:** `out/empty_sub` was created by `scp` but omitted by `escp`.
+  3. **Symlink inside `-r`:** `out/link_a.txt` was dereferenced and copied by `scp` but skipped by `escp`.
+- **What is needed to fix:** (1) Match SCP's target-directory nesting rule when the destination directory does not yet exist; (2) send/create empty directories in `sender.rs`/`receiver.rs`; (3) dereference symlinks in `iterate_file_worker`/`iterate_dir_worker`.
+- **Complexity:** Medium (touches directory traversal in `sender.rs` and path/dir creation in `receiver.rs`).
+
+## parity::test_48_flag_T_strict_filename
+- **Why it failed:** The test runs a remote-to-local transfer (`localhost:<src> <local_dst>`) with `-T`, and EScp exited `255` with `Error: "Host not specified. Expected [user@]host:[path]"` because EScp only checks the destination argument for `host:path` and does not support remote-to-local (pull) transfers yet.
+- **What is needed to fix:** Support remote-to-local transfers (detect `host:` on source arguments and run the local side as receiver / remote side as sender).
+- **Complexity:** High (requires reversing sender/receiver roles for pull mode).
+
+## parity::test_52_flag_X_sftp_option
+- **Why it failed:** EScp rejected `-X nrequests=16 -X buffer=65536` with exit `2` (`error: unexpected argument '-X' found`) because `-X` is not defined in `EScp_Args`.
+- **What is needed to fix:** Add `-X` (`Vec<String>`, hidden/compat no-op) to `EScp_Args` in `src/escp.rs` so scripts passing OpenSSH SFTP tuning flags don't fail CLI parsing.
+- **Complexity:** Trivial (3 lines in `src/escp.rs`).
+
+## parity::test_59_single_file_trailing_slash_nonexistent
+- **Why it failed:** `escp src/foo localhost:dst/baz/` (where `baz` does not exist) succeeded with exit `0` and auto-created `baz/`, whereas `scp` failed with exit `1` (`dest open ".../baz/": Failure`).
+- **What is needed to fix:** In `src/escp/receiver.rs`, when the destination path ends with `/` and is not an existing directory (and not `-r`), return an error and exit non-zero instead of auto-creating the directory.
+- **Complexity:** Low (validation check in `receiver.rs` + error propagation to sender exit code).
+
+## parity::test_60_single_file_missing_parent
+- **Why it failed:** `escp src/foo localhost:dst/no_such_dir/bar` succeeded with exit `0` and auto-created `no_such_dir/`, whereas `scp` failed with exit `1` (`No such file or directory`).
+- **What is needed to fix:** In `src/escp/receiver.rs`, do not auto-create missing parent directories for single-file non-recursive transfers; return an error and propagate a non-zero exit code to the sender.
+- **Complexity:** Low (guard `create_dir_all` in `receiver.rs` when not recursive + propagate error).
+
+## parity::test_63_multi_file_partial_missing
+- **Why it failed:** `escp src/good src/missing localhost:dst/baz` copied `good`, printed `Could not open file='.../missing'` to stderr, and exited `0` (`scp` exited `255`).
+- **What is needed to fix:** Track whether any source file failed to open/stat during iteration in `src/escp/sender.rs`, and exit non-zero at the end of the transfer if any errors occurred.
+- **Complexity:** Low (an `AtomicBool` / error counter in `sender.rs` checked before exit).
+
+## parity::test_65_recursive_dir_to_newdir
+- **Why it failed:** `escp -r src/dir localhost:dst/newdir` (where `newdir` does not exist) created `newdir/dir/a.txt` instead of `newdir/a.txt` like `scp`.
+- **What is needed to fix:** When copying a single source directory with `-r` and the destination path does not exist, strip the top-level source directory name so its contents are placed directly inside `newdir` (matching `scp`/`cp -r`).
+- **Complexity:** Medium (requires knowing on sender or receiver whether the destination already existed as a directory before transfer begins).
+
+## parity::test_67_recursive_dir_trailing_slash
+- **Why it failed:** `escp -r src/dir/ localhost:dst/newdir` created `newdir/dir/a.txt` instead of `newdir/a.txt` like `scp` (same root cause as `test_65`).
+- **What is needed to fix:** Same destination-existence nesting fix as `test_65_recursive_dir_to_newdir`.
+- **Complexity:** Medium (same fix as `test_65`).
+
+## parity::test_69_recursive_empty_dir
+- **Why it failed:** `escp -r src/empty_dir localhost:dst/dest` printed `Nothing to transfer, exiting.` and exited `1`, whereas `scp` created `dst/dest` and exited `0`.
+- **What is needed to fix:** Emit directory-creation specs (or empty-dir messages) from `sender.rs` to `receiver.rs` so empty directories are created and counted as valid work rather than triggering `Nothing to transfer`.
+- **Complexity:** Medium (extend file_spec / protocol handling in `sender.rs` and `receiver.rs` for directories).
+
+## parity::test_73_tilde_remote_path
+- **Why it failed:** `escp src/foo localhost:~/file.tmp` did not expand `~` to `$HOME` on the receiver (likely created a literal `~` directory or failed to place the file in `$HOME`), so the expected file in `$HOME` was missing.
+- **What is needed to fix:** In `src/escp/receiver.rs`, expand a leading `~` or `~/` in the destination path using `$HOME` (or `getpwuid`).
+- **Complexity:** Trivial (a few lines in `src/escp/receiver.rs`).
+
+## parity::test_74_remote_to_local
+- **Why it failed:** `escp localhost:<src> <local_dst>` exited `255` (`Error: "Host not specified. Expected [user@]host:[path]"`). EScp does not currently support remote-to-local (pull) transfers.
+- **What is needed to fix:** Implement pull mode (remote sender -> local receiver) when source arguments contain `host:path` and destination is local.
+- **Complexity:** High (same as `test_48_flag_T_strict_filename`).
+
+## parity::test_75_local_to_local
+- **Why it failed:** `escp <local_src> <local_dst>` exited `255` (`Error: "Host not specified. Expected [user@]host:[path]"`). EScp currently requires a remote host on the destination.
+- **What is needed to fix:** Detect when neither source nor destination specifies a remote host and perform a local copy (or spawn local `cp`/internal copy).
+- **Complexity:** Low to Medium (straightforward local copy path or delegating to local file copy logic).
+
+## parity::test_78_special_chars_and_utf8
+- **Why it failed:** All 4 special-character and UTF-8 files (`with space.txt`, `quote's.txt`, `meta$a;b&c.txt`, `café_日本語.txt`) transferred intact with exit `0`, but landed in `out/d/...` instead of `out/...` due to the `-r` new-directory nesting mismatch (same as `test_65`).
+- **What is needed to fix:** Same `-r` destination-existence nesting fix as `test_65_recursive_dir_to_newdir`.
+- **Complexity:** Medium (same fix as `test_65`).
+
+## parity::test_79_hidden_dotfiles
+- **Why it failed:** Single `.dotfile` passed, and recursive dotfiles (`.dotfile`, `.dotdir/.nested`) transferred intact, but landed in `out/tree/...` instead of `out/...` due to the `-r` new-directory nesting mismatch (same as `test_65`).
+- **What is needed to fix:** Same `-r` destination-existence nesting fix as `test_65_recursive_dir_to_newdir`.
+- **Complexity:** Medium (same fix as `test_65`).
+
+## parity::test_81_remote_wildcard_expansion
+- **Why it failed:** `escp 'localhost:/tmp/.../*.txt' <local_dst>/` exited `255` (`Error: "Host not specified. Expected [user@]host:[path]"`), because remote-to-local transfers (and remote glob expansion) are not implemented.
+- **What is needed to fix:** Implement remote-to-local pull mode plus remote glob expansion on the remote sender side.
+- **Complexity:** High (depends on pull mode from `test_74` plus remote globbing).
+
+## parity::test_86_symlink_to_file
+- **Why it failed:** Standalone symlink (`escp link.txt localhost:dest.txt`) passed, but inside `-r`, `escp` skipped the symlink entirely (`Nothing to transfer, exiting.`, exit `1`), whereas `scp -r` dereferenced it and copied the target file (exit `0`).
+- **What is needed to fix:** In `src/escp/sender.rs` (`iterate_dir_worker` / `iterate_file_worker`), follow symlinks (use `fs::metadata` / `stat` instead of skipping `DT_LNK` / `is_symlink()`) when traversing directories with `-r`.
+- **Complexity:** Low (update symlink handling in `sender.rs` directory iteration).
+
+## parity::test_87_symlink_to_dir
+- **Why it failed:** Inside `-r`, `escp` skipped the directory symlink (`Nothing to transfer, exiting.`, exit `1`), whereas `scp -r` followed it and recursively copied its contents (exit `0`).
+- **What is needed to fix:** In `src/escp/sender.rs`, follow symlinks pointing to directories during `-r` traversal (same root cause as `test_86`, paired with loop/depth protection from `test_88`).
+- **Complexity:** Low to Medium (follow symlinks in `sender.rs` + track max depth / visited `(dev, ino)`).
+
+## parity::test_88_circular_symlink_loop
+- **Why it failed:** `scp -r` followed the circular symlink loop, hit `Maximum directory depth exceeded: 64 levels`, and exited `1`. `escp -r` ignored the symlink completely, copied `a.txt`, and exited `0`.
+- **What is needed to fix:** Once symlinks are followed in `-r` (`test_86`/`test_87`), enforce a maximum recursion depth (e.g., 64 levels like OpenSSH `scp`), emit an error, and exit non-zero when exceeded.
+- **Complexity:** Low (track recursion depth in `dir_in`/`dir_out` channel messages in `sender.rs`).
+
+## parity::test_89_broken_dangling_symlink
+- **Why it failed:** Standalone dangling symlink passed (both exited non-zero), but inside `-r`, `escp` silently ignored the broken symlink and exited `0`, whereas `scp -r` reported `local stat "broken": No such file or directory` and exited `1`.
+- **What is needed to fix:** When following symlinks in `-r` (`test_86`), log an error and mark the transfer as having errors (non-zero exit status) when `stat()` fails with `ENOENT` on a symlink.
+- **Complexity:** Low (combines `test_86` and the error-flag tracking from `test_63`).
+
+## parity::test_90_hard_links
+- **Why it failed:** Both hard-linked files transferred as two separate files (matching SCP's inode behavior), but landed in `out/dir/{a,b}.txt` instead of `out/{a,b}.txt` due to the `-r` new-directory nesting mismatch (same as `test_65`).
+- **What is needed to fix:** Same `-r` destination-existence nesting fix as `test_65_recursive_dir_to_newdir`.
+- **Complexity:** Medium (same fix as `test_65`).
+
+## parity::test_92_special_files_fifo_socket
+- **Why it failed:** Both `scp` and `escp` exited `0` without hanging and skipped the FIFO and Unix socket, copying `regular.txt`, but `escp` placed it in `out/dir/regular.txt` instead of `out/regular.txt` due to the `-r` new-directory nesting mismatch (same as `test_65`).
+- **What is needed to fix:** Same `-r` destination-existence nesting fix as `test_65_recursive_dir_to_newdir` (and optionally log a warning for skipped non-regular files like `scp` does).
+- **Complexity:** Medium (same fix as `test_65`).
+
+## parity::test_93_unreadable_source_file
+- **Why it failed:** `escp` failed to open `secret.txt` (`Permission denied`), printed the error to stderr, and then **hung indefinitely** printing `Iterating ... Files: 0.0 (0/s)` until killed by the 15s timeout (`scp` exited `1` in 241ms).
+- **What is needed to fix:** In `src/escp/sender.rs`, when `iterate_file_worker` fails to open a file with `PermissionDenied` (or any open error), properly decrement/close the work counter or notify the main loop so the sender terminates cleanly with a non-zero exit code instead of deadlocking/spinning.
+- **Complexity:** Low to Medium (fix worker completion/error signaling in `src/escp/sender.rs`).
+
+## parity::test_95_special_permission_bits
+- **Why it failed:** With `-p`, both `scp` and `escp` matched (`04755` preserved/matched). Without `-p`, `scp` created `suid.bin` with mode `0755` (preserving execute bits modulo umask, stripping setuid), whereas `escp` created it with `0644`.
+- **What is needed to fix:** When `-p` is not set, pass the source file's base mode (`mode & 0o777`) when creating the destination file (subject to remote umask) instead of hardcoding `0644`/`0666`.
+- **Complexity:** Low (pass `mode & 0o777` in file creation on `receiver.rs` when `!preserve`).
+
+## parity::test_97_long_filename_and_deep_path
+- **Why it failed:** The 255-byte filename nested 20 directories deep transferred intact with exit `0`, but landed under `out/tree/level_00/...` instead of `out/level_00/...` due to the `-r` new-directory nesting mismatch (same as `test_65`).
+- **What is needed to fix:** Same `-r` destination-existence nesting fix as `test_65_recursive_dir_to_newdir`.
+- **Complexity:** Medium (same fix as `test_65`).
