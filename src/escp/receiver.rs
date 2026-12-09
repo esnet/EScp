@@ -705,6 +705,29 @@ fn send_file_error( fino: u64, name: String, errmsg: String, errno: i32 ) {
 
 }
 
+/// Resolves the destination root path for a transfer session.
+///
+/// For single-directory recursive transfers, the sender encodes `root` as
+/// `"<dest>\0<src_dir_name>"`. If `<dest>` (after tilde expansion) already
+/// exists as a directory on the receiver, files are placed under
+/// `<dest>/<src_dir_name>`; otherwise they are placed directly under `<dest>`
+/// (matching OpenSSH `scp -r` semantics).
+pub fn resolve_root(raw_root: &str) -> String {
+  if raw_root.is_empty() {
+    return String::new();
+  }
+  if let Some((dest, src_dir)) = raw_root.split_once('\0') {
+    let expanded_dest = expand_tilde(dest);
+    if !src_dir.is_empty() && std::path::Path::new(&expanded_dest).is_dir() {
+      format!("{}/{}", expanded_dest.trim_end_matches('/'), src_dir)
+    } else {
+      expanded_dest
+    }
+  } else {
+    expand_tilde(raw_root)
+  }
+}
+
 pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
 
   let args = safe_args.args;
@@ -720,6 +743,7 @@ pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
 
   let mut transfer_complete = false;
   let mut timeout = 100;
+  let mut resolved_root: Option<String> = None;
 
   initialize_receiver( safe_args, flags );
 
@@ -820,7 +844,7 @@ pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
       };
 
       let expanded_root = if !is_filecompletion && !root.is_empty() {
-        expand_tilde(root)
+        resolved_root.get_or_insert_with(|| resolve_root(root)).clone()
       } else {
         String::new()
       };

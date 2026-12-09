@@ -66,6 +66,70 @@ mod tests {
     }
 
     #[test]
+    #[timeout(300)]
+    fn test_encode_recursive_root() {
+      assert_eq!(escp::sender::encode_recursive_root("/dst/newdir", "dir"), "/dst/newdir\0dir");
+      assert_eq!(escp::sender::encode_recursive_root("", "dir"), "");
+      assert_eq!(escp::sender::encode_recursive_root("/dst/newdir", ""), "/dst/newdir");
+    }
+
+    #[test]
+    #[timeout(300)]
+    fn test_resolve_root_recursive_nesting() {
+      let base = std::env::temp_dir().join(format!("escp_resolve_root_{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&base);
+      let existing_dir = base.join("existingdir");
+      let non_existent = base.join("newdir");
+      let existing_file = base.join("existing_file");
+      std::fs::create_dir_all(&existing_dir).unwrap();
+      std::fs::write(&existing_file, b"regular").unwrap();
+
+      // Empty and plain roots
+      assert_eq!(escp::receiver::resolve_root(""), "");
+      assert_eq!(
+        escp::receiver::resolve_root(existing_dir.to_str().unwrap()),
+        existing_dir.to_str().unwrap()
+      );
+
+      // Non-existent destination -> place contents directly in newdir
+      let raw_new = format!("{}\0dir", non_existent.to_str().unwrap());
+      assert_eq!(
+        escp::receiver::resolve_root(&raw_new),
+        non_existent.to_str().unwrap()
+      );
+
+      // Existing directory destination -> nest under existingdir/dir
+      let raw_existing = format!("{}\0dir", existing_dir.to_str().unwrap());
+      assert_eq!(
+        escp::receiver::resolve_root(&raw_existing),
+        format!("{}/dir", existing_dir.to_str().unwrap())
+      );
+
+      // Existing directory destination with trailing slash -> existingdir/dir
+      let raw_existing_slash = format!("{}/\0dir", existing_dir.to_str().unwrap());
+      assert_eq!(
+        escp::receiver::resolve_root(&raw_existing_slash),
+        format!("{}/dir", existing_dir.to_str().unwrap())
+      );
+
+      // Existing regular file -> keep file path so open() fails with ENOTDIR
+      let raw_file = format!("{}\0dir", existing_file.to_str().unwrap());
+      assert_eq!(
+        escp::receiver::resolve_root(&raw_file),
+        existing_file.to_str().unwrap()
+      );
+
+      // Tilde destination (~ exists as a directory) -> $HOME/dir
+      let home = std::env::var("HOME").expect("HOME should be set");
+      assert_eq!(
+        escp::receiver::resolve_root("~\0dir"),
+        format!("{}/dir", home.trim_end_matches('/'))
+      );
+
+      let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     #[timeout(300000)]
     fn test_file_operations() {
       let temp_dir = escp::tst::create_memfs_test_files("escp_test_", 64, 0, 4096)

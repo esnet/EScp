@@ -139,6 +139,14 @@ fn convert_time( ti: f32, precise: bool ) -> String {
   }
 }
 
+pub fn encode_recursive_root(dest_path: &str, src_dir_name: &str) -> String {
+  if dest_path.is_empty() || src_dir_name.is_empty() {
+    dest_path.to_string()
+  } else {
+    format!("{}\0{}", dest_path, src_dir_name)
+  }
+}
+
 pub fn write_status<W: Write>(writer: &mut W, quiet: bool, msg: &[u8]) {
   if !quiet {
     _ = writer.write(msg);
@@ -1129,6 +1137,9 @@ fn iterate_files ( flags: &EScp_Args,
 
     debug!("iterate_files: source={:?} ({:?}) dest={:?}", flags.source, flags.source.len(), dest_path);
 
+    let recursive = unsafe { (*args.args).recursive };
+    let single_source = flags.source.len() == 1 && flags.file_list.is_empty();
+
     for fi in &flags.source {
       if fi.is_empty() { continue; };
 
@@ -1142,15 +1153,18 @@ fn iterate_files ( flags: &EScp_Args,
         }
       };
 
-      let recursive = unsafe { (*args.args).recursive };
-
-      if flags.source.len() == 1 && recursive==false {
+      if single_source && !recursive {
         _ = files_in.send(
               (fi_path.parent().unwrap().to_path_buf(),
                std::path::Path::new(fi_path.file_name().unwrap().to_str().unwrap()).to_path_buf(),
                dest_path
               ));
          dest_path = String::from("");
+      } else if single_source && recursive && fi_path.is_dir() && !dest_path.is_empty() {
+        if let Some(dir_name) = fi_path.file_name().and_then(|n| n.to_str()) {
+          dest_path = encode_recursive_root(&dest_path, dir_name);
+        }
+        _ = files_in.send((fi_path, PathBuf::new(), String::new()));
       } else {
         _ = files_in.send(
               (fi_path.parent().unwrap().to_path_buf(),
