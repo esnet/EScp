@@ -4,6 +4,144 @@ use escp;
 #[cfg(test)]
 mod tests {
     use ntest::timeout;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    static FILEOPEN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_posix_test_args() -> escp::logging::dtn_args_wrapper {
+      let args = unsafe { escp::args_new() };
+      unsafe {
+        (*args).recursive = false;
+        (*args).nodirect = true;
+        (*args).io_engine_name = b"posix\0".as_ptr() as *mut i8;
+        (*args).io_engine_tx = 1;
+        (*args).QD = 1;
+        (*args).thread_count = 1;
+        (*args).block = 1024 * 1024;
+        (*args).fob = escp::file_memoryinit(args as *mut ::std::os::raw::c_void, 0);
+        (*args).flags = libc::O_RDONLY;
+      }
+      escp::logging::dtn_args_wrapper { args }
+    }
+
+    #[test]
+    #[timeout(5000)]
+    fn test_unreadable_source_file_does_not_hang() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
+      let tmp_dir = escp::tst::mkdtemp_in_memfs("escp_unreadable_")
+        .expect("Failed to create temp dir");
+      let secret = tmp_dir.join("secret.txt");
+      std::fs::write(&secret, b"cannot read this\n").unwrap();
+      std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+      let safe_args = make_posix_test_args();
+      escp::sender::reset_fileopen_state();
+
+      let (files_in, files_out) = crossbeam_channel::bounded(16);
+      let (dir_in, _dir_out) = crossbeam_channel::unbounded();
+      let (msg_in, msg_out) = crossbeam_channel::bounded(16);
+
+      let mut handles = Vec::new();
+      for j in 0..4 {
+        let fo = files_out.clone();
+        let di = dir_in.clone();
+        let mi = msg_in.clone();
+        handles.push(
+          std::thread::Builder::new()
+            .name(format!("test_file_{}", j))
+            .spawn(move || escp::sender::iterate_file_worker(fo, di, mi, safe_args))
+            .unwrap(),
+        );
+      }
+      drop(msg_in);
+      drop(dir_in);
+
+      let canon_dir = std::fs::canonicalize(&tmp_dir).unwrap();
+      files_in
+        .send((canon_dir, std::path::PathBuf::from("secret.txt"), "secret.txt".to_string()))
+        .unwrap();
+
+      // Workers must exit cleanly and close msg_out rather than hanging.
+      let mut yielded = Vec::new();
+      while let Ok(item) = msg_out.recv() {
+        yielded.push(item.0);
+      }
+      for h in handles {
+        h.join().expect("worker thread panicked");
+      }
+
+      let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600));
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+
+      assert!(yielded.is_empty(), "Unreadable file should not be queued for transfer");
+      assert_eq!(escp::sender::fileopen_error_count(), 1);
+    }
+
+    #[test]
+    #[timeout(5000)]
+    fn test_unreadable_and_readable_files_continue_and_record_error() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
+      let tmp_dir = escp::tst::mkdtemp_in_memfs("escp_mixed_unreadable_")
+        .expect("Failed to create temp dir");
+      let secret = tmp_dir.join("secret.txt");
+      let readable = tmp_dir.join("ok.txt");
+      std::fs::write(&secret, b"cannot read this\n").unwrap();
+      std::fs::write(&readable, b"readable content\n").unwrap();
+      std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+      let safe_args = make_posix_test_args();
+      let close_fd = unsafe { (*(*safe_args.args).fob).close_fd.unwrap() };
+      escp::sender::reset_fileopen_state();
+
+      let (files_in, files_out) = crossbeam_channel::bounded(16);
+      let (dir_in, _dir_out) = crossbeam_channel::unbounded();
+      let (msg_in, msg_out) = crossbeam_channel::bounded(16);
+
+      let mut handles = Vec::new();
+      for j in 0..4 {
+        let fo = files_out.clone();
+        let di = dir_in.clone();
+        let mi = msg_in.clone();
+        handles.push(
+          std::thread::Builder::new()
+            .name(format!("test_mixed_file_{}", j))
+            .spawn(move || escp::sender::iterate_file_worker(fo, di, mi, safe_args))
+            .unwrap(),
+        );
+      }
+      drop(msg_in);
+      drop(dir_in);
+
+      let canon_dir = std::fs::canonicalize(&tmp_dir).unwrap();
+      files_in
+        .send((canon_dir.clone(), std::path::PathBuf::from("secret.txt"), String::new()))
+        .unwrap();
+      files_in
+        .send((canon_dir, std::path::PathBuf::from("ok.txt"), String::new()))
+        .unwrap();
+
+      let mut yielded = Vec::new();
+      while let Ok((name, fino, _st)) = msg_out.recv() {
+        yielded.push(name);
+        unsafe {
+          let fs = escp::file_getstats(fino);
+          (*fs).state = 1u64 << 30;
+          escp::file_iow_remove(fs, 0);
+          close_fd((*fs).fd);
+          escp::memset_avx(fs as *mut ::std::os::raw::c_void);
+        }
+      }
+      for h in handles {
+        h.join().expect("worker thread panicked");
+      }
+
+      let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600));
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+
+      assert_eq!(yielded, vec!["ok.txt".to_string()]);
+      assert_eq!(escp::sender::fileopen_error_count(), 1);
+    }
 
     #[test]
     #[timeout(300)]
@@ -132,6 +270,7 @@ mod tests {
     #[test]
     #[timeout(300000)]
     fn test_file_operations() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
       let temp_dir = escp::tst::create_memfs_test_files("escp_test_", 64, 0, 4096)
         .expect("Failed to create test files in memory filesystem");
 
