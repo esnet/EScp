@@ -446,14 +446,14 @@ pub fn escp_sender(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
       fc_worker(fc_in, fc2_in)).unwrap();
   }
 
-  let (bytes_total, files_total, mut files_ok) = iterate_files(
+  let (bytes_total, files_total, mut files_ok, dirs_total) = iterate_files(
     flags, safe_args, dest.unwrap_or("".to_string()),
     &fi,
     &mut fc_hash,
     &fc_out, &fc2_out );
-  debug!("Finished iterating files, total bytes={bytes_total}");
+  debug!("Finished iterating files, total bytes={bytes_total}, files={files_total}, dirs={dirs_total}");
 
-  if (bytes_total <= 0) && (files_total == 0) && (flags.io_engine != "shmem")  {
+  if (bytes_total <= 0) && (files_total == 0) && (dirs_total == 0) && (flags.io_engine != "shmem")  {
     eprintln!("Nothing to transfer, exiting.");
     process::exit(1);
   }
@@ -1064,6 +1064,8 @@ pub fn iterate_file_worker(
               eprintln!("\rMaximum directory depth exceeded: {} levels", MAX_DIR_DEPTH);
               GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
             } else {
+              let dir_name = filename.to_str().unwrap().to_string();
+              _ = msg_in.send((dir_name, 0, st));
               let _ = GLOBAL_FILEOPEN_CLEANUP.fetch_add(1, SeqCst);
               _ = dir_in.send((prefix, filename));
             }
@@ -1135,7 +1137,7 @@ fn iterate_files ( flags: &EScp_Args,
                  fc_hash: &mut HashMap<u64, (i64, String)>,
                   fc_out: &crossbeam_channel::Receiver<(u64, u32)>,
                  fc2_out: &crossbeam_channel::Receiver<(u64, u64)>
-                 ) -> (i64,u64,u64) {
+                 ) -> (i64,u64,u64,u64) {
 
   let msg_out;
   let mut files_ok:u64=0;
@@ -1280,6 +1282,7 @@ fn iterate_files ( flags: &EScp_Args,
 
   let mut bytes_total=0;
   let mut files_total=0;
+  let mut dirs_total=0;
   let mut files_sent=0;
 
   let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(1);
@@ -1399,17 +1402,20 @@ fn iterate_files ( flags: &EScp_Args,
         }
       }
 
-      if (*fc_hash).contains_key(&fino) {
-        let (crc, _) = (*fc_hash).get(&fino).unwrap();
-        (*fc_hash).insert( fino, ( *crc, fi.clone() ) );
+      if fino > 0 {
+        if (*fc_hash).contains_key(&fino) {
+          let (crc, _) = (*fc_hash).get(&fino).unwrap();
+          (*fc_hash).insert( fino, ( *crc, fi.clone() ) );
+        } else {
+          (*fc_hash).insert( fino, ( -1, fi.clone() ) );
+        }
+        files_total += 1;
+        bytes_total += st.st_size;
       } else {
-        (*fc_hash).insert( fino, ( -1, fi.clone() ) );
+        dirs_total += 1;
       }
 
       vec.push_back( (fino, fi, st) );
-
-      files_total += 1;
-      bytes_total += st.st_size;
       counter += 1;
 
       if counter > counter_max {
@@ -1520,7 +1526,7 @@ fn iterate_files ( flags: &EScp_Args,
   }
 
   debug!("iterate_files: is finished");
-  (bytes_total, files_total, files_ok)
+  (bytes_total, files_total, files_ok, dirs_total)
 }
 
 

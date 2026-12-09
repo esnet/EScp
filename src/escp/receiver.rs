@@ -728,6 +728,16 @@ pub fn resolve_root(raw_root: &str) -> String {
   }
 }
 
+pub fn resolve_dir_path(expanded_root: &str, entry_name: &str) -> String {
+  if expanded_root.is_empty() {
+    expand_tilde(entry_name)
+  } else if entry_name.is_empty() {
+    expanded_root.to_string()
+  } else {
+    format!("{}/{}", expanded_root.trim_end_matches('/'), entry_name)
+  }
+}
+
 pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
 
   let args = safe_args.args;
@@ -858,6 +868,18 @@ pub fn escp_receiver(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
       for entry in fs.files().unwrap() {
         if !is_filecompletion {
           let filename = entry.name().unwrap();
+          if entry.fino() == 0 {
+            let dir_path = resolve_dir_path(&expanded_root, filename);
+            if !dir_path.is_empty() {
+              debug!("Creating directory: {}", dir_path);
+              if let Err(e) = fs::create_dir_all(&dir_path) {
+                let errno = e.raw_os_error().unwrap_or(libc::EIO);
+                info!("Error creating directory {:?}: {}", dir_path, e);
+                send_file_error(0, dir_path, e.to_string(), errno);
+              }
+            }
+            continue;
+          }
           let full_path = if expanded_root.is_empty() {
             if let Some((dest, src_name)) = filename.split_once('\0') {
               format!("{}\0{}", expand_tilde(dest), src_name)

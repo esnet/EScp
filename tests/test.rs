@@ -143,7 +143,7 @@ mod tests {
       assert_eq!(escp::sender::fileopen_error_count(), 1);
     }
 
-    fn run_recursive_workers(root_dir: &std::path::Path) -> (Vec<String>, u64) {
+    fn run_recursive_workers(root_dir: &std::path::Path) -> (Vec<String>, Vec<String>, u64) {
       let safe_args = make_posix_test_args();
       unsafe {
         (*safe_args.args).recursive = true;
@@ -190,7 +190,12 @@ mod tests {
       drop(files_in);
 
       let mut yielded = Vec::new();
+      let mut dirs = Vec::new();
       while let Ok((name, fino, _st)) = msg_out.recv() {
+        if fino == 0 {
+          dirs.push(name);
+          continue;
+        }
         yielded.push(name);
         unsafe {
           let fs = escp::file_getstats(fino);
@@ -208,7 +213,8 @@ mod tests {
       }
 
       yielded.sort();
-      (yielded, escp::sender::fileopen_error_count())
+      dirs.sort();
+      (yielded, dirs, escp::sender::fileopen_error_count())
     }
 
     #[test]
@@ -227,13 +233,14 @@ mod tests {
       std::os::unix::fs::symlink(&target_file, tree.join("link.txt")).unwrap();
       std::os::unix::fs::symlink(&real_dir, tree.join("dir_link")).unwrap();
 
-      let (yielded, errors) = run_recursive_workers(&tree);
+      let (yielded, dirs, errors) = run_recursive_workers(&tree);
       let _ = std::fs::remove_dir_all(&tmp_dir);
 
       assert_eq!(
         yielded,
         vec!["dir_link/inside.txt".to_string(), "link.txt".to_string()]
       );
+      assert_eq!(dirs, vec!["".to_string(), "dir_link".to_string()]);
       assert_eq!(errors, 0);
     }
 
@@ -248,7 +255,7 @@ mod tests {
       std::fs::write(dir.join("ok.txt"), b"ok file\n").unwrap();
       std::os::unix::fs::symlink("/nonexistent_escp_target", dir.join("broken")).unwrap();
 
-      let (yielded, errors) = run_recursive_workers(&dir);
+      let (yielded, _dirs, errors) = run_recursive_workers(&dir);
       let _ = std::fs::remove_dir_all(&tmp_dir);
 
       assert_eq!(yielded, vec!["ok.txt".to_string()]);
@@ -266,11 +273,36 @@ mod tests {
       std::fs::write(dir.join("a.txt"), b"loop file\n").unwrap();
       std::os::unix::fs::symlink("..", dir.join("loop")).unwrap();
 
-      let (yielded, errors) = run_recursive_workers(&dir);
+      let (yielded, _dirs, errors) = run_recursive_workers(&dir);
       let _ = std::fs::remove_dir_all(&tmp_dir);
 
       assert_eq!(yielded.len(), escp::sender::MAX_DIR_DEPTH / 2);
       assert!(errors >= 1, "Expected depth-limit error for circular symlink loop");
+    }
+
+    #[test]
+    #[timeout(30000)]
+    fn test_empty_dir_emits_dir_entry() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
+      let tmp_dir = escp::tst::mkdtemp_in_memfs("escp_empty_dir_")
+        .expect("Failed to create temp dir");
+      let tree = tmp_dir.join("tree");
+      std::fs::create_dir_all(tree.join("empty_sub")).unwrap();
+
+      let (yielded, dirs, errors) = run_recursive_workers(&tree);
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+
+      assert!(yielded.is_empty());
+      assert_eq!(dirs, vec!["".to_string(), "empty_sub".to_string()]);
+      assert_eq!(errors, 0);
+    }
+
+    #[test]
+    #[timeout(300)]
+    fn test_resolve_dir_path() {
+      assert_eq!(escp::receiver::resolve_dir_path("/dst/out", ""), "/dst/out");
+      assert_eq!(escp::receiver::resolve_dir_path("/dst/out/", "empty_sub"), "/dst/out/empty_sub");
+      assert_eq!(escp::receiver::resolve_dir_path("", "empty_dir"), "empty_dir");
     }
 
     #[test]

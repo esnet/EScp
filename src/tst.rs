@@ -353,6 +353,10 @@ pub fn iterate_dir( dir_root: String ) -> bool {
         }
     }
 
+    if fino == 0 {
+      continue;
+    }
+
     unsafe {
       let fs = file_getstats( fino );
       (*fs).state = 1u64 << 30;

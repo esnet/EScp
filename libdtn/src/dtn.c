@@ -347,6 +347,11 @@ struct network_obj* network_initrx ( int socket,
 }
 
 void meta_init( struct network_obj* knob ) {
+  if ( atomic_load(&metabuf) != NULL ) {
+    knob->block = 'meta';
+    return;
+  }
+
   char* a = aligned_alloc( 4096, METABUF_SZ + 8192 );
   VRFY( a, "bad alloc" );
 
