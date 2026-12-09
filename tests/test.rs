@@ -143,6 +143,136 @@ mod tests {
       assert_eq!(escp::sender::fileopen_error_count(), 1);
     }
 
+    fn run_recursive_workers(root_dir: &std::path::Path) -> (Vec<String>, u64) {
+      let safe_args = make_posix_test_args();
+      unsafe {
+        (*safe_args.args).recursive = true;
+      }
+      let close_fd = unsafe { (*(*safe_args.args).fob).close_fd.unwrap() };
+      escp::sender::reset_fileopen_state();
+
+      let (files_in, files_out) = crossbeam_channel::bounded(1024);
+      let (dir_in, dir_out) = crossbeam_channel::unbounded();
+      let (msg_in, msg_out) = crossbeam_channel::bounded(1024);
+
+      let mut file_handles = Vec::new();
+      for j in 0..4 {
+        let fo = files_out.clone();
+        let di = dir_in.clone();
+        let mi = msg_in.clone();
+        file_handles.push(
+          std::thread::Builder::new()
+            .name(format!("test_sym_file_{}", j))
+            .spawn(move || escp::sender::iterate_file_worker(fo, di, mi, safe_args))
+            .unwrap(),
+        );
+      }
+
+      let mut dir_handles = Vec::new();
+      for j in 0..2 {
+        let dir_o = dir_out.clone();
+        let fi = files_in.clone();
+        dir_handles.push(
+          std::thread::Builder::new()
+            .name(format!("test_sym_dir_{}", j))
+            .spawn(move || escp::sender::iterate_dir_worker(dir_o, fi, safe_args))
+            .unwrap(),
+        );
+      }
+
+      drop(msg_in);
+      drop(dir_in);
+
+      let canon_dir = std::fs::canonicalize(root_dir).unwrap();
+      files_in
+        .send((canon_dir, std::path::PathBuf::new(), String::new()))
+        .unwrap();
+      drop(files_in);
+
+      let mut yielded = Vec::new();
+      while let Ok((name, fino, _st)) = msg_out.recv() {
+        yielded.push(name);
+        unsafe {
+          let fs = escp::file_getstats(fino);
+          (*fs).state = 1u64 << 30;
+          escp::file_iow_remove(fs, 0);
+          close_fd((*fs).fd);
+          escp::memset_avx(fs as *mut ::std::os::raw::c_void);
+        }
+      }
+      for h in file_handles {
+        h.join().expect("file worker thread panicked");
+      }
+      for h in dir_handles {
+        h.join().expect("dir worker thread panicked");
+      }
+
+      yielded.sort();
+      (yielded, escp::sender::fileopen_error_count())
+    }
+
+    #[test]
+    #[timeout(30000)]
+    fn test_symlink_to_file_and_dir_dereferenced() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
+      let tmp_dir = escp::tst::mkdtemp_in_memfs("escp_symlink_deref_")
+        .expect("Failed to create temp dir");
+      let target_file = tmp_dir.join("target.txt");
+      let real_dir = tmp_dir.join("real_dir");
+      let tree = tmp_dir.join("tree");
+      std::fs::write(&target_file, b"symlink file target\n").unwrap();
+      std::fs::create_dir_all(&real_dir).unwrap();
+      std::fs::write(real_dir.join("inside.txt"), b"inside real dir\n").unwrap();
+      std::fs::create_dir_all(&tree).unwrap();
+      std::os::unix::fs::symlink(&target_file, tree.join("link.txt")).unwrap();
+      std::os::unix::fs::symlink(&real_dir, tree.join("dir_link")).unwrap();
+
+      let (yielded, errors) = run_recursive_workers(&tree);
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+
+      assert_eq!(
+        yielded,
+        vec!["dir_link/inside.txt".to_string(), "link.txt".to_string()]
+      );
+      assert_eq!(errors, 0);
+    }
+
+    #[test]
+    #[timeout(30000)]
+    fn test_broken_symlink_in_dir_records_error_and_continues() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
+      let tmp_dir = escp::tst::mkdtemp_in_memfs("escp_symlink_broken_")
+        .expect("Failed to create temp dir");
+      let dir = tmp_dir.join("dir");
+      std::fs::create_dir_all(&dir).unwrap();
+      std::fs::write(dir.join("ok.txt"), b"ok file\n").unwrap();
+      std::os::unix::fs::symlink("/nonexistent_escp_target", dir.join("broken")).unwrap();
+
+      let (yielded, errors) = run_recursive_workers(&dir);
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+
+      assert_eq!(yielded, vec!["ok.txt".to_string()]);
+      assert_eq!(errors, 1);
+    }
+
+    #[test]
+    #[timeout(30000)]
+    fn test_circular_symlink_loop_hits_max_depth_and_terminates() {
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
+      let tmp_dir = escp::tst::mkdtemp_in_memfs("escp_symlink_loop_")
+        .expect("Failed to create temp dir");
+      let dir = tmp_dir.join("dir");
+      std::fs::create_dir_all(&dir).unwrap();
+      std::fs::write(dir.join("a.txt"), b"loop file\n").unwrap();
+      std::os::unix::fs::symlink("..", dir.join("loop")).unwrap();
+
+      let (yielded, errors) = run_recursive_workers(&dir);
+      let _ = std::fs::remove_dir_all(&tmp_dir);
+
+      assert_eq!(yielded.len(), escp::sender::MAX_DIR_DEPTH / 2);
+      assert!(errors >= 1, "Expected depth-limit error for circular symlink loop");
+    }
+
     #[test]
     #[timeout(300)]
     fn test_int_conversion() {
@@ -270,10 +400,10 @@ mod tests {
     #[test]
     #[timeout(300000)]
     fn test_file_operations() {
-      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
       let temp_dir = escp::tst::create_memfs_test_files("escp_test_", 64, 0, 4096)
         .expect("Failed to create test files in memory filesystem");
 
+      let _guard = FILEOPEN_TEST_LOCK.lock().unwrap();
       eprintln!("Iterating directory {}", temp_dir.path.display());
       assert_eq!( escp::tst::iterate_dir(temp_dir.path.to_string_lossy().into_owned()), true );
 

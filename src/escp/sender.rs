@@ -6,6 +6,7 @@ use yaml_rust2::Yaml;
 
 static GLOBAL_FILEOPEN_COUNT: usize = 4; // # threads to use for opening files
 static GLOBAL_DIROPEN_COUNT: usize = 2;  // # Threads to iterate directory
+pub const MAX_DIR_DEPTH: usize = 64;     // Match OpenSSH scp max recursion depth
 
 static GLOBAL_FILEOPEN_CLEANUP: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_FILEOPEN_TAIL:    AtomicU64 = AtomicU64::new(0);
@@ -903,7 +904,8 @@ pub fn iterate_dir_worker(  dir_out:  crossbeam_channel::Receiver<(PathBuf, Path
         let new_path = filename.join(s);
         let path_name = new_path.to_str().unwrap();
 
-        if ((*fi).d_type as u32 == DT_REG) || ((*fi).d_type as u32 == DT_DIR) {
+        let d_type = (*fi).d_type as u32;
+        if (d_type == DT_REG) || (d_type == DT_DIR) || (d_type == DT_LNK) || (d_type == DT_UNKNOWN) {
           debug!("iterate_dir_worker: added {p_str} {path_name}");
           _ = files_in.send((prefix.clone(), new_path, String::new()));
         } else {
@@ -977,22 +979,32 @@ pub fn iterate_file_worker(
       debug!("iterate_file_worker: Worker {} is unready", id);
     }
 
-    let path = prefix.join(filename.clone()).canonicalize().unwrap_or("".into());
-    if path.to_str().unwrap() == "" {
-      info!("iterate_file_worker: Ignoring p={:?} f={:?}, not on disk", prefix, filename);
-      eprintln!("iterate_file_worker: Ignoring p={:?} f={:?}, not on disk", prefix, filename);
-      GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
-      continue;
-    }
-    if ! path.starts_with(prefix.clone()) {
+    let full_path = prefix.join(&filename);
+    if filename.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
       eprintln!("iterate_file_worker: Ignoring {:?}, outside of prefix {:?}",
-            path, prefix);
+            full_path, prefix);
       info!("iterate_file_worker: Ignoring {:?}, outside of prefix {:?}",
-            path, prefix);
+            full_path, prefix);
       continue;
     }
 
-    c_str = CString::new(path.to_str().unwrap()).unwrap();
+    let meta = match fs::metadata(&full_path) {
+      Ok(m) => m,
+      Err(e) => {
+        info!("iterate_file_worker: Ignoring p={:?} f={:?}, {}", prefix, filename, e);
+        eprintln!("iterate_file_worker: Ignoring p={:?} f={:?}, {}", prefix, filename, e);
+        GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
+        continue;
+      }
+    };
+
+    if !meta.is_file() && !meta.is_dir() {
+      info!("Ignoring non-regular file {:?}", full_path);
+      eprintln!("\rIgnoring non-regular file {:?}", full_path);
+      continue;
+    }
+
+    c_str = CString::new(full_path.to_str().unwrap()).unwrap();
 
     unsafe {
       let mut st: stat = std::mem::zeroed();
@@ -1046,8 +1058,15 @@ pub fn iterate_file_worker(
 
         libc::S_IFDIR => {
           if recursive {
-            let _ = GLOBAL_FILEOPEN_CLEANUP.fetch_add(1, SeqCst);
-            _ = dir_in.send((prefix, filename));
+            let depth = filename.components().count();
+            if depth >= MAX_DIR_DEPTH {
+              error!("Maximum directory depth exceeded: {} levels at {:?}", MAX_DIR_DEPTH, filename);
+              eprintln!("\rMaximum directory depth exceeded: {} levels", MAX_DIR_DEPTH);
+              GLOBAL_FILEOPEN_ERRORS.fetch_add(1, SeqCst);
+            } else {
+              let _ = GLOBAL_FILEOPEN_CLEANUP.fetch_add(1, SeqCst);
+              _ = dir_in.send((prefix, filename));
+            }
           } else {
             info!("Ignoring directory {f} because recursive mode not set");
             eprintln!("\rIgnoring directory {f} because recursive mode not set");
@@ -1055,15 +1074,6 @@ pub fn iterate_file_worker(
           if close_fd(fd) == -1 {
             info!("Error closing file descriptor (directory)");
           }
-          continue;
-        }
-        libc::S_IFLNK => {
-          info!("Ignoring link {f}");
-          eprintln!("\rIgnoring link {f}");
-          if close_fd(fd) == -1 {
-            info!("Error closing file descriptor (symlink)");
-          }
-          _ = close_fd(fd);
           continue;
         }
         libc::S_IFREG => { /* add */ }
