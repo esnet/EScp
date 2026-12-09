@@ -50,6 +50,22 @@ mod tests {
     }
 
     #[test]
+    #[timeout(300)]
+    fn test_write_status_quiet_suppresses_output() {
+      let mut buf: Vec<u8> = Vec::new();
+      escp::sender::write_status(&mut buf, true, b"\rComplete\n");
+      assert!(buf.is_empty());
+    }
+
+    #[test]
+    #[timeout(300)]
+    fn test_write_status_non_quiet_writes_output() {
+      let mut buf: Vec<u8> = Vec::new();
+      escp::sender::write_status(&mut buf, false, b"\rComplete\n");
+      assert_eq!(buf, b"\rComplete\n");
+    }
+
+    #[test]
     #[timeout(300000)]
     fn test_file_operations() {
       let temp_dir = escp::tst::create_memfs_test_files("escp_test_", 64, 0, 4096)

@@ -139,6 +139,13 @@ fn convert_time( ti: f32, precise: bool ) -> String {
   }
 }
 
+pub fn write_status<W: Write>(writer: &mut W, quiet: bool, msg: &[u8]) {
+  if !quiet {
+    _ = writer.write(msg);
+    _ = writer.flush();
+  }
+}
+
 pub fn escp_sender(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
   let args = safe_args.args;
   let (host,dest, user, ssh_port);
@@ -401,10 +408,7 @@ pub fn escp_sender(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
 
   unsafe {
     fi = std::fs::File::from_raw_fd(1);
-    if !flags.quiet {
-      _ = fi.write(b"\rCalculating ... ");
-      _ = fi.flush();
-    }
+    write_status(&mut fi, flags.quiet, b"\rCalculating ... ");
   }
 
   let fc_out;
@@ -549,8 +553,7 @@ pub fn escp_sender(safe_args: logging::dtn_args_wrapper, flags: &EScp_Args) {
 
   unsafe { meta_complete(); }
 
-  _ = fi.write("\rComplete\n".as_bytes());
-  _ = fi.flush();
+  write_status(&mut fi, flags.quiet, b"\rComplete\n");
   info!("Transfer complete");
 
   unsafe {
